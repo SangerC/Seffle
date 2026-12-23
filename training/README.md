@@ -34,6 +34,10 @@ seffle export-sft \
   --max-rounds 7
 ```
 
+The 40-task recipe generates five review pairs. Each pair includes a regression and a correct change to the same function. The generator reports distinct review inputs separately from the total. Larger suites reuse the five behaviors with different sizes.
+
+For reviews, `--only-passed` requires a structured JSON reply with an empty findings array for clean controls. For a buggy change it requires one unambiguous finding per expected issue, with a matching repository-relative path, a P0–P2 severity and a nonempty summary matching the task keywords. Extra findings, Markdown-only replies and older review rollouts without an eligibility flag are skipped. Re-run older review tasks to include them. The filter still uses keyword heuristics and can misread intent. Inspect review examples before training. Unfiltered exports retain all examples as before.
+
 ## 3. Run 12 GB QLoRA SFT (WSL2 / NVIDIA GPU)
 
 Stop Ollama first so the GPU has full 12 GB VRAM free:
