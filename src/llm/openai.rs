@@ -1,5 +1,5 @@
-use crate::auth::{AuthCredentials, refresh_codex_credentials};
-use crate::config::ToolFormat;
+use crate::auth::{AuthCredentials, refresh_codex_credentials, should_use_chat_completions};
+use crate::config::{ToolFormat, WireApi};
 use crate::llm::{
     ContextItem, ModelClient, ModelRequest, ModelStreamEvent, ModelTurnOutput, TokenUsage,
     ToolCall, parse_retry_after_ms, parse_timeout_pragma, repl_tool_description,
@@ -21,12 +21,17 @@ const MAX_TRANSIENT_RETRIES: usize = 5;
 pub struct OpenAiResponsesClient {
     http: reqwest::Client,
     creds: Arc<RwLock<AuthCredentials>>,
+    wire_api: WireApi,
     refresh_lock: Arc<Mutex<()>>,
     originator: String,
 }
 
 impl OpenAiResponsesClient {
     pub fn new(creds: AuthCredentials) -> Result<Self> {
+        Self::new_with_wire_api(creds, WireApi::Auto)
+    }
+
+    pub fn new_with_wire_api(creds: AuthCredentials, wire_api: WireApi) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent("seffle/0.1.0")
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
@@ -37,9 +42,14 @@ impl OpenAiResponsesClient {
         Ok(Self {
             http,
             creds: Arc::new(RwLock::new(creds)),
+            wire_api,
             refresh_lock: Arc::new(Mutex::new(())),
             originator,
         })
+    }
+
+    fn uses_chat_completions(&self, creds: &AuthCredentials) -> bool {
+        !creds.is_codex_backend() && should_use_chat_completions(creds.endpoint(), self.wire_api)
     }
 
     fn resolve_tool_format(req: &ModelRequest) -> ToolFormat {
@@ -223,6 +233,25 @@ impl OpenAiResponsesClient {
         payload
     }
 
+    /// Build a standard OpenAI Chat Completions (`/v1/chat/completions`) payload for local and
+    /// third-party OpenAI-compatible servers (Ollama, vLLM, SGLang, llama.cpp, mlx_lm).
+    pub fn build_chat_completions_payload(req: &ModelRequest) -> Value {
+        let messages = context_items_to_chat_messages(&req.instructions, &req.input);
+        let tools = chat_completions_tools_schema(req.repl_mode);
+        let mut payload = json!({
+            "model": req.model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": if req.allow_tools { "auto" } else { "none" },
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        });
+        if let Some(effort) = &req.reasoning_effort {
+            payload["reasoning_effort"] = Value::String(effort.clone());
+        }
+        payload
+    }
+
     async fn send_once(
         &self,
         creds: &AuthCredentials,
@@ -275,7 +304,13 @@ impl ModelClient for OpenAiResponsesClient {
         req: ModelRequest,
         stream_tx: Option<mpsc::UnboundedSender<ModelStreamEvent>>,
     ) -> Result<ModelTurnOutput> {
-        let payload = self.build_payload(&req);
+        let initial_creds = self.creds.read().await.clone();
+        let chat_mode = self.uses_chat_completions(&initial_creds);
+        let payload = if chat_mode {
+            Self::build_chat_completions_payload(&req)
+        } else {
+            self.build_payload(&req)
+        };
 
         let mut last_err: Option<anyhow::Error> = None;
         for attempt in 0..=MAX_TRANSIENT_RETRIES {
@@ -344,9 +379,18 @@ impl ModelClient for OpenAiResponsesClient {
                 .or_else(|| req.turn_state.clone());
 
             let emitted_any_delta = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            match parse_sse_stream(resp, turn_state, stream_tx.clone(), emitted_any_delta.clone())
+            let parsed_res = if chat_mode {
+                parse_chat_completions_sse_stream(
+                    resp,
+                    stream_tx.clone(),
+                    emitted_any_delta.clone(),
+                )
                 .await
-            {
+            } else {
+                parse_sse_stream(resp, turn_state, stream_tx.clone(), emitted_any_delta.clone())
+                    .await
+            };
+            match parsed_res {
                 Ok(out) => return Ok(out),
                 Err(e) => {
                     let msg = format!("{e:#}");
@@ -800,6 +844,414 @@ fn parse_usage(u: &Value) -> TokenUsage {
     }
 }
 
+/// Standard OpenAI Chat Completions `tools` array for the single Seffle `repl` tool.
+/// Shared by both the `/v1/chat/completions` client AND the `export-sft` dataset exporter!
+pub fn chat_completions_tools_schema(mode: crate::config::ReplMode) -> Value {
+    json!([{
+        "type": "function",
+        "function": {
+            "name": "repl",
+            "description": repl_tool_description(mode),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "Code to execute in the persistent REPL."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Optional execution timeout in milliseconds (default 45000)."
+                    }
+                },
+                "required": ["code"],
+                "additionalProperties": false
+            }
+        }
+    }])
+}
+
+/// Convert canonical `ContextItem` IR + system instructions into clean OpenAI ChatML `messages`.
+/// Coalesces consecutive assistant text + tool calls into a single assistant turn so local chat
+/// templates (Qwen3, Llama, Mistral, TRL/Unsloth) always see valid role alternation!
+pub fn context_items_to_chat_messages(instructions: &str, items: &[ContextItem]) -> Vec<Value> {
+    let mut messages = Vec::new();
+    if !instructions.trim().is_empty() {
+        messages.push(json!({
+            "role": "system",
+            "content": instructions
+        }));
+    }
+
+    let mut i = 0;
+    while i < items.len() {
+        match &items[i] {
+            ContextItem::UserText { .. } | ContextItem::UserImage { .. } => {
+                let mut text_parts = Vec::new();
+                let mut has_image = false;
+                let mut parts_json = Vec::new();
+                while i < items.len() {
+                    match &items[i] {
+                        ContextItem::UserText { text } => {
+                            text_parts.push(text.clone());
+                            parts_json.push(json!({ "type": "text", "text": text }));
+                            i += 1;
+                        }
+                        ContextItem::UserImage {
+                            mime_type,
+                            data_base64,
+                        } => {
+                            has_image = true;
+                            parts_json.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": format!("data:{mime_type};base64,{data_base64}") }
+                            }));
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if has_image {
+                    messages.push(json!({ "role": "user", "content": parts_json }));
+                } else {
+                    messages.push(json!({ "role": "user", "content": text_parts.join("\n") }));
+                }
+            }
+            ContextItem::DeveloperText { text } => {
+                // Local OpenAI-compatible templates (Qwen3/Llama/Ollama/vLLM) widely drop or
+                // reject mid-history `developer` role; map cleanly to `user`.
+                messages.push(json!({ "role": "user", "content": text }));
+                i += 1;
+            }
+            ContextItem::AssistantText { .. } | ContextItem::ToolCall { .. } => {
+                let mut text_parts = Vec::new();
+                let mut tool_calls = Vec::new();
+                while i < items.len() {
+                    match &items[i] {
+                        ContextItem::AssistantText { text } => {
+                            if !text.is_empty() {
+                                text_parts.push(text.clone());
+                            }
+                            i += 1;
+                        }
+                        ContextItem::ToolCall {
+                            call_id,
+                            name,
+                            code,
+                            raw_arguments,
+                            ..
+                        } => {
+                            let args = raw_arguments
+                                .clone()
+                                .unwrap_or_else(|| json!({ "code": code }).to_string());
+                            tool_calls.push(json!({
+                                "id": call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": args
+                                }
+                            }));
+                            i += 1;
+                        }
+                        ContextItem::OpaqueReasoning { .. } => {
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                let mut msg = json!({ "role": "assistant" });
+                let joined = text_parts.join("");
+                if !joined.is_empty() {
+                    msg["content"] = Value::String(joined);
+                } else if tool_calls.is_empty() {
+                    msg["content"] = Value::String(String::new());
+                } else {
+                    msg["content"] = Value::Null;
+                }
+                if !tool_calls.is_empty() {
+                    msg["tool_calls"] = Value::Array(tool_calls);
+                }
+                messages.push(msg);
+            }
+            ContextItem::ToolResult {
+                call_id, output, ..
+            } => {
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": output
+                }));
+                i += 1;
+            }
+            ContextItem::OpaqueReasoning { .. } => {
+                i += 1;
+            }
+        }
+    }
+    messages
+}
+
+#[derive(Default)]
+struct ChatToolCallBuf {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Default)]
+struct ChatStreamAccumulator {
+    response_id: Option<String>,
+    text: String,
+    tool_calls: BTreeMap<usize, ChatToolCallBuf>,
+    usage: TokenUsage,
+    saw_any_chunk: bool,
+    emitted_any_delta: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl ChatStreamAccumulator {
+    fn handle_chunk(
+        &mut self,
+        data: &str,
+        stream_tx: &Option<mpsc::UnboundedSender<ModelStreamEvent>>,
+    ) -> Result<bool> {
+        let trimmed = data.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        if trimmed == "[DONE]" {
+            return Ok(true);
+        }
+        let val: Value = serde_json::from_str(trimmed)
+            .with_context(|| format!("invalid chat-completions SSE JSON: {trimmed}"))?;
+        if let Some(err) = val.get("error") {
+            bail!("Chat Completions error: {err}");
+        }
+        self.saw_any_chunk = true;
+        if let Some(id) = val.get("id").and_then(|v| v.as_str()) {
+            self.response_id = Some(id.to_string());
+        }
+        if let Some(u) = val.get("usage").filter(|v| !v.is_null()) {
+            let input_tokens = u
+                .get("prompt_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let cached_input_tokens = u
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let output_tokens = u
+                .get("completion_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let reasoning_tokens = u
+                .get("completion_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let total_tokens = u
+                .get("total_tokens")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(input_tokens + output_tokens);
+            self.usage = TokenUsage {
+                input_tokens,
+                cached_input_tokens,
+                output_tokens,
+                reasoning_tokens,
+                total_tokens,
+            };
+        }
+
+        if let Some(delta) = val
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("delta"))
+        {
+            if let Some(r) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(flag) = &self.emitted_any_delta {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if let Some(tx) = stream_tx {
+                    let _ = tx.send(ModelStreamEvent::ReasoningDelta(r.to_string()));
+                }
+            }
+            if let Some(content) = delta
+                .get("content")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                self.text.push_str(content);
+                if let Some(flag) = &self.emitted_any_delta {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if let Some(tx) = stream_tx {
+                    let _ = tx.send(ModelStreamEvent::TextDelta(content.to_string()));
+                }
+            }
+            if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let buf = self.tool_calls.entry(idx).or_default();
+                    if let Some(id) = tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+                    {
+                        buf.id = id.to_string();
+                    }
+                    if let Some(f) = tc.get("function") {
+                        if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
+                            buf.name.push_str(n);
+                        }
+                        if let Some(a) = f.get("arguments").and_then(|v| v.as_str()) {
+                            buf.arguments.push_str(a);
+                            if let Some(flag) = &self.emitted_any_delta {
+                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            if let Some(tx) = stream_tx {
+                                let _ = tx.send(ModelStreamEvent::ToolCallDelta {
+                                    call_id: buf.id.clone(),
+                                    delta: a.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn finish(self) -> Result<ModelTurnOutput> {
+        if !self.saw_any_chunk {
+            bail!("Chat Completions SSE stream ended with no chunks");
+        }
+        let mut output_items = Vec::new();
+        if !self.text.is_empty() {
+            output_items.push(ContextItem::assistant_text(self.text.clone()));
+        }
+        let mut tool_calls = Vec::new();
+        for (idx, tc) in self.tool_calls {
+            let call_id = if tc.id.is_empty() {
+                format!("call_{idx}_{}", uuid::Uuid::new_v4().simple())
+            } else {
+                tc.id
+            };
+            let name = if tc.name.is_empty() {
+                "repl".to_string()
+            } else {
+                tc.name
+            };
+            let (code, timeout_ms, parse_error) = match serde_json::from_str::<Value>(&tc.arguments)
+            {
+                Ok(parsed) => match parsed.get("code").and_then(|v| v.as_str()) {
+                    Some(c) => {
+                        let t = parsed
+                            .get("timeout_ms")
+                            .and_then(|v| v.as_u64())
+                            .or_else(|| parse_timeout_pragma(c));
+                        (c.to_string(), t, None)
+                    }
+                    None => (
+                        String::new(),
+                        None,
+                        Some(format!(
+                            "malformed `{name}` tool call: missing string field `code`"
+                        )),
+                    ),
+                },
+                Err(e) => (
+                    String::new(),
+                    None,
+                    Some(format!(
+                        "malformed `{name}` tool call JSON arguments: {e}"
+                    )),
+                ),
+            };
+            output_items.push(ContextItem::ToolCall {
+                call_id: call_id.clone(),
+                name: name.clone(),
+                code: code.clone(),
+                is_custom: false,
+                raw_arguments: Some(tc.arguments),
+            });
+            tool_calls.push(ToolCall {
+                call_id,
+                name,
+                code,
+                timeout_ms,
+                is_custom: false,
+                parse_error,
+            });
+        }
+        Ok(ModelTurnOutput {
+            response_id: self.response_id,
+            output_items,
+            assistant_text: self.text,
+            tool_calls,
+            usage: self.usage,
+            turn_state: None,
+        })
+    }
+}
+
+async fn parse_chat_completions_sse_stream(
+    resp: reqwest::Response,
+    stream_tx: Option<mpsc::UnboundedSender<ModelStreamEvent>>,
+    emitted_any_delta: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<ModelTurnOutput> {
+    let mut byte_stream = resp.bytes_stream();
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut acc = ChatStreamAccumulator {
+        emitted_any_delta: Some(emitted_any_delta),
+        ..Default::default()
+    };
+
+    loop {
+        let next_chunk = tokio::time::timeout(
+            Duration::from_secs(STREAM_IDLE_TIMEOUT_SECS),
+            byte_stream.next(),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("SSE stream idle timeout after {STREAM_IDLE_TIMEOUT_SECS}s")
+        })?;
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
+        let chunk = chunk_res.context("error reading SSE stream chunk")?;
+        raw_buf.extend_from_slice(&chunk);
+
+        while let Some(nl_pos) = raw_buf.iter().position(|&b| b == b'\n') {
+            let mut line_bytes: Vec<u8> = raw_buf.drain(..=nl_pos).collect();
+            if line_bytes.last() == Some(&b'\n') {
+                line_bytes.pop();
+            }
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes.pop();
+            }
+            let line = String::from_utf8_lossy(&line_bytes);
+            if let Some(data) = line.strip_prefix("data:") {
+                if acc.handle_chunk(data, &stream_tx)? {
+                    return acc.finish();
+                }
+            }
+        }
+    }
+    if !raw_buf.is_empty() {
+        let line = String::from_utf8_lossy(&raw_buf);
+        if let Some(data) = line.strip_prefix("data:") {
+            let _ = acc.handle_chunk(data, &stream_tx)?;
+        }
+    }
+    acc.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,5 +1353,57 @@ mod tests {
         assert_eq!(content[0]["type"], "input_text");
         assert_eq!(content[1]["type"], "input_image");
         assert_eq!(content[1]["image_url"], "data:image/png;base64,iVBORw0KGgo=");
+    }
+
+    #[test]
+    fn chat_completions_payload_and_stream_accumulator_handle_local_servers() {
+        let msgs = context_items_to_chat_messages(
+            "You are Seffle.",
+            &[
+                ContextItem::user_text("Fix bug"),
+                ContextItem::assistant_text("Checking"),
+                ContextItem::ToolCall {
+                    call_id: "c1".into(),
+                    name: "repl".into(),
+                    code: "print(42)".into(),
+                    is_custom: false,
+                    raw_arguments: None,
+                },
+                ContextItem::tool_result("c1", "42", false),
+            ],
+        );
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["content"], "Checking");
+        assert_eq!(msgs[2]["tool_calls"][0]["id"], "c1");
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[3]["tool_call_id"], "c1");
+
+        let mut acc = ChatStreamAccumulator::default();
+        acc.handle_chunk(
+            r#"{"id":"chatcmpl-1","choices":[{"delta":{"reasoning_content":"think","tool_calls":[{"index":0,"id":"call_1","function":{"name":"repl","arguments":"{\"code\":\"pr"}}]}}]}"#,
+            &None,
+        )
+        .unwrap();
+        acc.handle_chunk(
+            r#"{"id":"chatcmpl-1","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"int(7)\"}"}}]}}]}"#,
+            &None,
+        )
+        .unwrap();
+        acc.handle_chunk(
+            r#"{"id":"chatcmpl-1","choices":[],"usage":{"prompt_tokens":200,"prompt_tokens_details":{"cached_tokens":150},"completion_tokens":25,"total_tokens":225}}"#,
+            &None,
+        )
+        .unwrap();
+        assert!(acc.handle_chunk("[DONE]", &None).unwrap());
+        let out = acc.finish().unwrap();
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].call_id, "call_1");
+        assert_eq!(out.tool_calls[0].code, "print(7)");
+        assert_eq!(out.usage.input_tokens, 200);
+        assert_eq!(out.usage.cached_input_tokens, 150);
+        assert_eq!(out.usage.output_tokens, 25);
     }
 }

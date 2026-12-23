@@ -850,6 +850,10 @@ impl AgentSession {
         self.subagents.clone()
     }
 
+    pub fn instructions(&self) -> &str {
+        &self.instructions
+    }
+
     pub async fn context_stats(&self) -> ContextStats {
         self.context.lock().await.stats()
     }

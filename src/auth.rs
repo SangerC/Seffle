@@ -1,4 +1,4 @@
-use crate::config::AuthPreference;
+use crate::config::{AuthPreference, WireApi};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -176,10 +176,47 @@ fn current_wsl_windows_profile() -> Option<PathBuf> {
     None
 }
 
-fn format_responses_endpoint(base: &str) -> String {
+pub fn is_loopback_base_url(base: &str) -> bool {
+    let lower = base.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or(&lower);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_no_port = if host.starts_with('[') {
+        host.split(']').next().unwrap_or(host).trim_start_matches('[')
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    matches!(host_no_port, "localhost" | "127.0.0.1" | "::1")
+}
+
+pub fn should_use_chat_completions(endpoint: &str, wire_api: WireApi) -> bool {
+    match wire_api {
+        WireApi::ChatCompletions => true,
+        WireApi::Responses => false,
+        WireApi::Auto => {
+            let lower = endpoint.to_ascii_lowercase();
+            if lower.ends_with("/chat/completions") {
+                return true;
+            }
+            if lower.ends_with("/responses") {
+                return false;
+            }
+            // Official OpenAI / Codex hosts speak Responses API; custom/local OpenAI-compatible
+            // servers (Ollama, vLLM, SGLang, llama.cpp, mlx_lm) speak Chat Completions by default.
+            !(lower.contains("api.openai.com") || lower.contains("chatgpt.com"))
+        }
+    }
+}
+
+fn format_openai_endpoint(base: &str, wire_api: WireApi) -> String {
     let trimmed = base.trim_end_matches('/');
-    if trimmed.ends_with("/responses") {
-        trimmed.to_string()
+    if trimmed.ends_with("/chat/completions") || trimmed.ends_with("/responses") {
+        return trimmed.to_string();
+    }
+    if should_use_chat_completions(trimmed, wire_api) {
+        format!("{trimmed}/chat/completions")
     } else {
         format!("{trimmed}/responses")
     }
@@ -190,10 +227,22 @@ pub fn resolve_auth(
     explicit_file: Option<&Path>,
     base_url: Option<&str>,
 ) -> Result<AuthCredentials> {
+    resolve_auth_with_wire_api(pref, explicit_file, base_url, WireApi::Auto)
+}
+
+pub fn resolve_auth_with_wire_api(
+    pref: AuthPreference,
+    explicit_file: Option<&Path>,
+    base_url: Option<&str>,
+    wire_api: WireApi,
+) -> Result<AuthCredentials> {
     let api_base = base_url
         .map(ToString::to_string)
         .or_else(|| std::env::var("OPENAI_BASE_URL").ok());
-    let custom_api_endpoint = api_base.as_deref().map(format_responses_endpoint);
+    let custom_api_endpoint = api_base
+        .as_deref()
+        .map(|b| format_openai_endpoint(b, wire_api));
+    let is_local = api_base.as_deref().is_some_and(is_loopback_base_url);
 
     // Trust boundary: NEVER send ChatGPT OAuth tokens to a third-party/custom base_url.
     let explicit_custom_host = base_url.is_some();
@@ -207,6 +256,12 @@ pub fn resolve_auth(
                         .unwrap_or_else(|| OPENAI_RESPONSES_URL.to_string()),
                 });
             }
+        }
+        if is_local {
+            return Ok(AuthCredentials::ApiKey {
+                api_key: "local".to_string(),
+                endpoint: custom_api_endpoint.unwrap_or_else(|| OPENAI_RESPONSES_URL.to_string()),
+            });
         }
         bail!("OPENAI_API_KEY is not set (required by --auth api-key).");
     }
@@ -279,6 +334,13 @@ pub fn resolve_auth(
                 endpoint: custom_api_endpoint.unwrap_or_else(|| OPENAI_RESPONSES_URL.to_string()),
             });
         }
+    }
+
+    if is_local {
+        return Ok(AuthCredentials::ApiKey {
+            api_key: "local".to_string(),
+            endpoint: custom_api_endpoint.unwrap_or_else(|| OPENAI_RESPONSES_URL.to_string()),
+        });
     }
 
     bail!(

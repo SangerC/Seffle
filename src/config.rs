@@ -114,6 +114,31 @@ impl std::str::FromStr for ProviderPreference {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WireApi {
+    /// Automatically uses `/responses` for OpenAI/Codex hosts and `/chat/completions` for local
+    /// or custom OpenAI-compatible servers (vLLM, SGLang, Ollama, llama.cpp, mlx_lm).
+    #[default]
+    Auto,
+    Responses,
+    ChatCompletions,
+}
+
+impl std::str::FromStr for WireApi {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(WireApi::Auto),
+            "responses" | "response" => Ok(WireApi::Responses),
+            "chat-completions" | "chat" | "completions" => Ok(WireApi::ChatCompletions),
+            other => Err(format!(
+                "unknown wire api '{other}' (expected auto, responses, chat-completions)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AuthPreference {
@@ -378,6 +403,7 @@ pub struct SeffleConfig {
     pub repl_mode: ReplMode,
     pub prompt_profile: PromptProfile,
     pub tool_format: ToolFormat,
+    pub wire_api: WireApi,
     pub auth: AuthPreference,
     pub auth_file: Option<PathBuf>,
     pub base_url: Option<String>,
@@ -438,6 +464,10 @@ impl Default for SeffleConfig {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(PromptProfile::Default);
+        let wire_api = std::env::var("SEFFLE_WIRE_API")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(WireApi::Auto);
         Self {
             provider: ProviderPreference::Auto,
             model,
@@ -446,6 +476,7 @@ impl Default for SeffleConfig {
             repl_mode: ReplMode::Python,
             prompt_profile,
             tool_format: ToolFormat::Auto,
+            wire_api,
             auth: AuthPreference::Auto,
             auth_file: std::env::var("SEFFLE_AUTH_FILE").ok().map(PathBuf::from),
             base_url: std::env::var("SEFFLE_BASE_URL").ok(),

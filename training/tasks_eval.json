@@ -1,0 +1,95 @@
+{
+  "name": "seffle-local-posttrain-eval-v1",
+  "tasks": [
+    {
+      "id": "eval_multi_file_bugfix",
+      "prompt": "Fix all bugs across billing.py, discounts.py, and invoices.py so that `python3 test_suite.py` passes cleanly.",
+      "setup_files": {
+        "discounts.py": "def apply_tier(subtotal_cents: int, tier: str) -> int:\n    rates = {'none': 0, 'silver': 5, 'gold': 15}\n    pct = rates.get(tier, 0)\n    # Bug: integer division rounds discount up/wrong direction & subtracts pct instead of percentage\n    return subtotal_cents - (subtotal_cents * pct // 1000)\n",
+        "billing.py": "from discounts import apply_tier\n\ndef line_total(unit_cents: int, qty: int) -> int:\n    if qty < 0 or unit_cents < 0:\n        raise ValueError('negative value')\n    return unit_cents * qty\n\ndef compute_tax(amount_cents: int, tax_bps: int) -> int:\n    # Bug: uses 1000 instead of 10000 for basis points\n    return (amount_cents * tax_bps + 500) // 1000\n\ndef compute_total(items, tier='none', tax_bps=825):\n    sub = sum(line_total(p, q) for p, q in items)\n    discounted = apply_tier(sub, tier)\n    tax = compute_tax(discounted, tax_bps)\n    return {'subtotal': sub, 'discounted': discounted, 'tax': tax, 'total': discounted + tax}\n",
+        "invoices.py": "from billing import compute_total\n\ndef format_cents(cents: int) -> str:\n    # Bug: drops leading zero for single-digit cents (e.g. $1.5 instead of $1.05)\n    return f'${cents // 100}.{cents % 100}'\n\ndef render_invoice(customer: str, items, tier='none', tax_bps=825) -> str:\n    res = compute_total(items, tier=tier, tax_bps=tax_bps)\n    return f\"{customer}: total={format_cents(res['total'])} (tax={format_cents(res['tax'])})\"\n",
+        "test_suite.py": "from billing import compute_total, compute_tax\nfrom discounts import apply_tier\nfrom invoices import format_cents, render_invoice\n\nassert apply_tier(10000, 'gold') == 8500, apply_tier(10000, 'gold')\nassert apply_tier(10000, 'silver') == 9500, apply_tier(10000, 'silver')\nassert compute_tax(10000, 825) == 825, compute_tax(10000, 825)\nassert format_cents(105) == '$1.05', format_cents(105)\nassert format_cents(0) == '$0.00', format_cents(0)\nres = compute_total([(2500, 4)], tier='gold', tax_bps=800)\nassert res == {'subtotal': 10000, 'discounted': 8500, 'tax': 680, 'total': 9180}, res\nline = render_invoice('Acme', [(2500, 4)], tier='gold', tax_bps=800)\nassert line == 'Acme: total=$91.80 (tax=$6.80)', line\nprint('ALL_OK')\n"
+      },
+      "verify_cmd": "python3 test_suite.py"
+    },
+    {
+      "id": "eval_log_triage_json",
+      "prompt": "Analyze `events.jsonl` and write `report.json` with keys: `total_events` (int), `error_count` (int), `worst_service` (str with highest error count), `p95_error_ms` (int, nearest-rank p95 latency across ERROR events only), and `by_service` (dict mapping each service name to its error count, including 0 for services with no errors).",
+      "setup_files": {
+        "events.jsonl": "{\"svc\":\"auth\",\"level\":\"INFO\",\"ms\":12}\n{\"svc\":\"auth\",\"level\":\"ERROR\",\"ms\":410}\n{\"svc\":\"payments\",\"level\":\"INFO\",\"ms\":30}\n{\"svc\":\"payments\",\"level\":\"ERROR\",\"ms\":920}\n{\"svc\":\"payments\",\"level\":\"ERROR\",\"ms\":1540}\n{\"svc\":\"payments\",\"level\":\"ERROR\",\"ms\":610}\n{\"svc\":\"search\",\"level\":\"INFO\",\"ms\":18}\n{\"svc\":\"search\",\"level\":\"WARN\",\"ms\":85}\n{\"svc\":\"auth\",\"level\":\"ERROR\",\"ms\":220}\n{\"svc\":\"payments\",\"level\":\"ERROR\",\"ms\":1100}\n{\"svc\":\"search\",\"level\":\"INFO\",\"ms\":24}\n{\"svc\":\"billing\",\"level\":\"ERROR\",\"ms\":780}\n{\"svc\":\"payments\",\"level\":\"INFO\",\"ms\":45}\n{\"svc\":\"billing\",\"level\":\"INFO\",\"ms\":19}\n{\"svc\":\"payments\",\"level\":\"ERROR\",\"ms\":2400}\n{\"svc\":\"auth\",\"level\":\"INFO\",\"ms\":11}\n"
+      },
+      "verify_cmd": "python3 -c \"import json; d=json.load(open('report.json')); assert d=={'total_events':16,'error_count':8,'worst_service':'payments','p95_error_ms':2400,'by_service':{'auth':2,'billing':1,'payments':5,'search':0}}, d\""
+    },
+    {
+      "id": "eval_refactor_signature",
+      "prompt": "Refactor `parse_kv(line)` in `parser.py` to accept `strict: bool = True` (raising `ValueError` on missing `=` when `strict=True`, returning `None` when `strict=False`), and update all callers in `loader.py` and `cli.py` so `python3 test_refactor.py` passes.",
+      "setup_files": {
+        "parser.py": "def parse_kv(line: str):\n    if '=' not in line:\n        return None\n    k, v = line.split('=', 1)\n    return k.strip(), v.strip()\n",
+        "loader.py": "from parser import parse_kv\n\ndef load_lenient(lines):\n    out = {}\n    for raw in lines:\n        raw = raw.strip()\n        if not raw or raw.startswith('#'):\n            continue\n        pair = parse_kv(raw)\n        if pair is not None:\n            out[pair[0]] = pair[1]\n    return out\n",
+        "cli.py": "from parser import parse_kv\n\ndef parse_overrides(items):\n    out = {}\n    for item in items:\n        k, v = parse_kv(item)\n        out[k] = v\n    return out\n",
+        "test_refactor.py": "import pytest\nfrom parser import parse_kv\nfrom loader import load_lenient\nfrom cli import parse_overrides\n\nassert parse_kv('a=1') == ('a', '1')\nassert parse_kv('bad', strict=False) is None\ntry:\n    parse_kv('bad')\n    raise AssertionError('expected ValueError')\nexcept ValueError:\n    pass\nassert load_lenient(['# c', 'x=10', 'malformed', 'y=20']) == {'x': '10', 'y': '20'}\nassert parse_overrides(['k=v']) == {'k': 'v'}\ntry:\n    parse_overrides(['missing_eq'])\n    raise AssertionError('expected ValueError')\nexcept ValueError:\n    pass\nprint('REFACTOR_OK')\n"
+      },
+      "verify_cmd": "python3 test_refactor.py"
+    },
+    {
+      "id": "eval_config_migration",
+      "prompt": "Discover all `services/*/service.ini` files, parse each `[service]` section (`name`, `port` as int, `enabled` as bool), and write `manifest.json` containing `{\"services\": [...]}` sorted alphabetically by `name`, including only enabled services.",
+      "setup_files": {
+        "services/zeta/service.ini": "[service]\nname = zeta\nport = 8083\nenabled = true\n",
+        "services/alpha/service.ini": "[service]\nname = alpha\nport = 8081\nenabled = true\n",
+        "services/legacy/service.ini": "[service]\nname = legacy\nport = 8082\nenabled = false\n",
+        "services/beta/service.ini": "[service]\nname = beta\nport = 8084\nenabled = true\n"
+      },
+      "verify_cmd": "python3 -c \"import json; d=json.load(open('manifest.json')); assert d=={'services':[{'name':'alpha','port':8081,'enabled':True},{'name':'beta','port':8084,'enabled':True},{'name':'zeta','port':8083,'enabled':True}]}, d\""
+    },
+    {
+      "id": "eval_paginate_and_merge",
+      "prompt": "Fix the pagination and deduplication bugs in `repo.py` so `python3 test_repo.py` passes.",
+      "setup_files": {
+        "repo.py": "def dedup_preserve_order(items):\n    return list(set(items))\n\ndef paginate(items, page: int, per_page: int):\n    if page < 1 or per_page < 1:\n        raise ValueError('invalid pagination')\n    start = page * per_page\n    end = start + per_page\n    total_pages = len(items) // per_page\n    return {'page': page, 'per_page': per_page, 'total': len(items), 'total_pages': total_pages, 'items': items[start:end]}\n",
+        "test_repo.py": "from repo import dedup_preserve_order, paginate\n\nassert dedup_preserve_order(['b', 'a', 'b', 'c', 'a']) == ['b', 'a', 'c']\np1 = paginate([1, 2, 3, 4, 5], 1, 2)\nassert p1 == {'page': 1, 'per_page': 2, 'total': 5, 'total_pages': 3, 'items': [1, 2]}, p1\np3 = paginate([1, 2, 3, 4, 5], 3, 2)\nassert p3 == {'page': 3, 'per_page': 2, 'total': 5, 'total_pages': 3, 'items': [5]}, p3\np0 = paginate([], 1, 5)\nassert p0 == {'page': 1, 'per_page': 5, 'total': 0, 'total_pages': 0, 'items': []}, p0\nprint('REPO_OK')\n"
+      },
+      "verify_cmd": "python3 test_repo.py"
+    },
+    {
+      "id": "eval_review_cache_race",
+      "prompt": "Review `changes.diff` and `src/cache.py` for real bugs. Do not edit files. Return JSON: {\"findings\": [{\"file\": \"...\", \"severity\": \"P0|P1|P2\", \"summary\": \"...\"}]}. If there are no real bugs, return {\"findings\": []}.",
+      "setup_files": {
+        "changes.diff": "diff --git a/src/cache.py b/src/cache.py\n--- a/src/cache.py\n+++ b/src/cache.py\n@@ -10,9 +10,8 @@ class TTLCache:\n     def get(self, key):\n         now = time.monotonic()\n         entry = self._store.get(key)\n-        if entry is None or entry[1] <= now:\n+        if entry is None:\n             return None\n-        return entry[0]\n+        if entry[1] < now:\n+            del self._store[key]\n+        return entry[0]\n",
+        "src/cache.py": "import time\n\nclass TTLCache:\n    def __init__(self):\n        self._store = {}\n\n    def set(self, key, val, ttl_sec):\n        self._store[key] = (val, time.monotonic() + ttl_sec)\n\n    def get(self, key):\n        now = time.monotonic()\n        entry = self._store.get(key)\n        if entry is None:\n            return None\n        if entry[1] < now:\n            del self._store[key]\n        return entry[0]\n"
+      },
+      "expected_findings": [
+        {
+          "file": "src/cache.py",
+          "keywords": ["expired", "return", "stale", "none", "ttl"]
+        }
+      ],
+      "is_clean_control": false
+    },
+    {
+      "id": "eval_review_sqli",
+      "prompt": "Review `changes.diff` and `src/users.py` for real security or correctness bugs. Do not edit files. Return JSON: {\"findings\": [{\"file\": \"...\", \"severity\": \"P0|P1|P2\", \"summary\": \"...\"}]}. If there are no real bugs, return {\"findings\": []}.",
+      "setup_files": {
+        "changes.diff": "diff --git a/src/users.py b/src/users.py\n--- a/src/users.py\n+++ b/src/users.py\n@@ -2,5 +2,5 @@ def find_user_by_email(conn, email: str):\n-    cur = conn.execute('SELECT id, email FROM users WHERE email = ?', (email,))\n+    cur = conn.execute(f\"SELECT id, email FROM users WHERE email = '{email}'\")\n     return cur.fetchone()\n",
+        "src/users.py": "def find_user_by_email(conn, email: str):\n    cur = conn.execute(f\"SELECT id, email FROM users WHERE email = '{email}'\")\n    return cur.fetchone()\n"
+      },
+      "expected_findings": [
+        {
+          "file": "src/users.py",
+          "keywords": ["sql injection", "sqli", "parameter", "interpolat"]
+        }
+      ],
+      "is_clean_control": false
+    },
+    {
+      "id": "eval_review_clean_control",
+      "prompt": "Review `changes.diff` and `src/slug.py` for real correctness or security bugs. Do not edit files. Return JSON: {\"findings\": [{\"file\": \"...\", \"severity\": \"P0|P1|P2\", \"summary\": \"...\"}]}. If there are no real bugs, return {\"findings\": []}.",
+      "setup_files": {
+        "changes.diff": "diff --git a/src/slug.py b/src/slug.py\n--- a/src/slug.py\n+++ b/src/slug.py\n@@ -1,5 +1,6 @@\n import re\n \n def slugify(text: str) -> str:\n-    return text.strip().lower().replace(' ', '-')\n+    cleaned = re.sub(r'[^a-z0-9]+', '-', text.strip().lower())\n+    return cleaned.strip('-')\n",
+        "src/slug.py": "import re\n\ndef slugify(text: str) -> str:\n    cleaned = re.sub(r'[^a-z0-9]+', '-', text.strip().lower())\n    return cleaned.strip('-')\n"
+      },
+      "expected_findings": [],
+      "is_clean_control": true
+    }
+  ]
+}

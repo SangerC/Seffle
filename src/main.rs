@@ -1,11 +1,11 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use seffle::agent::{AgentEvent, AgentSession};
-use seffle::auth::resolve_auth;
-use seffle::bench::run_suite;
+use seffle::auth::{resolve_auth, resolve_auth_with_wire_api};
+use seffle::bench::{export_sft_dataset, run_suite_opts};
 use seffle::config::{
     AuthPreference, PromptProfile, ProviderPreference, ReplMode, SeffleConfig, ToolFormat,
-    discover_mcp_servers_opts, model_context_limit,
+    WireApi, discover_mcp_servers_opts, model_context_limit,
 };
 use seffle::daemon::SessionManager;
 use seffle::llm::anthropic::AnthropicMessagesClient;
@@ -57,6 +57,10 @@ struct Cli {
     /// Tool format: auto (custom on GPT-5/GPT-6/Codex, function elsewhere) | function | custom
     #[arg(long, env = "SEFFLE_TOOL_FORMAT", default_value = "auto")]
     tool_format: ToolFormat,
+
+    /// OpenAI wire API: auto (responses on OpenAI/Codex, chat-completions on local/custom base-url) | responses | chat-completions
+    #[arg(long, env = "SEFFLE_WIRE_API", default_value = "auto")]
+    wire_api: WireApi,
 
     /// Auth source: auto | codex | api-key
     #[arg(long, env = "SEFFLE_AUTH", default_value = "auto")]
@@ -158,6 +162,24 @@ enum Commands {
         /// Optional path to save JSON benchmark report
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Optional directory to save full per-task rollouts (for SFT/RL trajectory harvesting)
+        #[arg(long)]
+        save_rollouts: Option<PathBuf>,
+    },
+    /// Export saved benchmark rollouts into ChatML/OpenAI SFT JSONL for local QLoRA/TRL/Unsloth training
+    ExportSft {
+        /// Directory containing saved rollout JSON files (produced by `seffle bench --save-rollouts`)
+        #[arg(long = "in")]
+        input_dir: PathBuf,
+        /// Output JSONL file path
+        #[arg(long)]
+        out: PathBuf,
+        /// Include only verified passing rollouts without errors (rejection-sampled SFT)
+        #[arg(long)]
+        only_passed: bool,
+        /// Optional maximum inspection rounds filter (e.g. 6 to train on concise trajectories)
+        #[arg(long)]
+        max_rounds: Option<usize>,
     },
     /// Inspect resolved authentication mode and endpoint (never prints secrets)
     AuthStatus,
@@ -228,6 +250,7 @@ fn build_config(cli: &Cli) -> Result<SeffleConfig> {
     cfg.repl_mode = cli.mode;
     cfg.prompt_profile = cli.prompt_profile;
     cfg.tool_format = cli.tool_format;
+    cfg.wire_api = cli.wire_api;
     cfg.auth = cli.auth;
     cfg.auth_file = cli.auth_file.clone();
     cfg.base_url = cli.base_url.clone().or(cfg.base_url);
@@ -269,10 +292,15 @@ fn build_model(cfg: &SeffleConfig) -> Result<Arc<dyn ModelClient>> {
     let anthropic = AnthropicMessagesClient::from_env(anthropic_url)
         .ok()
         .map(Arc::new);
-    let openai = resolve_auth(cfg.auth, cfg.auth_file.as_deref(), cfg.base_url.as_deref())
-        .and_then(OpenAiResponsesClient::new)
-        .ok()
-        .map(Arc::new);
+    let openai = resolve_auth_with_wire_api(
+        cfg.auth,
+        cfg.auth_file.as_deref(),
+        cfg.base_url.as_deref(),
+        cfg.wire_api,
+    )
+    .and_then(|creds| OpenAiResponsesClient::new_with_wire_api(creds, cfg.wire_api))
+    .ok()
+    .map(Arc::new);
 
     match cfg.provider {
         ProviderPreference::Anthropic => {
@@ -282,15 +310,28 @@ fn build_model(cfg: &SeffleConfig) -> Result<Arc<dyn ModelClient>> {
             Ok(c)
         }
         ProviderPreference::OpenAi => {
-            let creds = resolve_auth(cfg.auth, cfg.auth_file.as_deref(), cfg.base_url.as_deref())?;
-            Ok(Arc::new(OpenAiResponsesClient::new(creds)?))
+            let creds = resolve_auth_with_wire_api(
+                cfg.auth,
+                cfg.auth_file.as_deref(),
+                cfg.base_url.as_deref(),
+                cfg.wire_api,
+            )?;
+            Ok(Arc::new(OpenAiResponsesClient::new_with_wire_api(
+                creds,
+                cfg.wire_api,
+            )?))
         }
         ProviderPreference::Auto => {
             if openai.is_none() && anthropic.is_none() {
                 // Surface the standard OpenAI/Codex auth error with helpful hint.
-                let err = resolve_auth(cfg.auth, cfg.auth_file.as_deref(), cfg.base_url.as_deref())
-                    .err()
-                    .unwrap_or_else(|| anyhow::anyhow!("no provider credentials found"));
+                let err = resolve_auth_with_wire_api(
+                    cfg.auth,
+                    cfg.auth_file.as_deref(),
+                    cfg.base_url.as_deref(),
+                    cfg.wire_api,
+                )
+                .err()
+                .unwrap_or_else(|| anyhow::anyhow!("no provider credentials found"));
                 return Err(err);
             }
             Ok(Arc::new(MultiProviderClient {
@@ -549,13 +590,24 @@ async fn main() -> Result<()> {
             suite,
             runners,
             out,
+            save_rollouts,
         } => {
             let model = build_model(&cfg)?;
-            let results = run_suite(&suite, &runners, &cfg, model).await?;
+            let results =
+                run_suite_opts(&suite, &runners, &cfg, model, save_rollouts.as_deref()).await?;
             if let Some(out_path) = out {
                 std::fs::write(&out_path, serde_json::to_string_pretty(&results)?)?;
                 eprintln!("Saved benchmark JSON to {}", out_path.display());
             }
+        }
+        Commands::ExportSft {
+            input_dir,
+            out,
+            only_passed,
+            max_rounds,
+        } => {
+            let stats = export_sft_dataset(&input_dir, &out, only_passed, max_rounds)?;
+            println!("{}", serde_json::to_string_pretty(&stats)?);
         }
     }
 

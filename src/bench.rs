@@ -1,11 +1,13 @@
 use crate::agent::{AgentSession, CompactionEvent, OutputTruncationStats, TimingBreakdown};
 use crate::config::{PromptProfile, ReplMode, SeffleConfig};
-use crate::llm::{ModelClient, TokenUsage};
+use crate::llm::openai::{chat_completions_tools_schema, context_items_to_chat_messages};
+use crate::llm::{ContextItem, ModelClient, TokenUsage};
 use crate::sandbox::SandboxMode;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -117,9 +119,22 @@ pub async fn run_suite(
     base_config: &SeffleConfig,
     model: Arc<dyn ModelClient>,
 ) -> Result<Vec<BenchRunResult>> {
+    run_suite_opts(suite_path, runners, base_config, model, None).await
+}
+
+pub async fn run_suite_opts(
+    suite_path: &Path,
+    runners: &[String],
+    base_config: &SeffleConfig,
+    model: Arc<dyn ModelClient>,
+    save_rollouts_dir: Option<&Path>,
+) -> Result<Vec<BenchRunResult>> {
     let raw = std::fs::read_to_string(suite_path)
         .with_context(|| format!("failed to read benchmark suite {}", suite_path.display()))?;
     let suite: BenchSuite = serde_json::from_str(&raw)?;
+    if let Some(dir) = save_rollouts_dir {
+        std::fs::create_dir_all(dir)?;
+    }
 
     let mut results = Vec::new();
     for task in &suite.tasks {
@@ -148,7 +163,16 @@ pub async fn run_suite(
                     base_config.repl_mode,
                     base_config.prompt_profile,
                 )?;
-                run_seffle_task(&workdir, task, mode, profile, base_config, model.clone()).await
+                run_seffle_task(
+                    &workdir,
+                    task,
+                    mode,
+                    profile,
+                    base_config,
+                    model.clone(),
+                    save_rollouts_dir,
+                )
+                .await
             };
 
             let _ = std::fs::remove_dir_all(&workdir);
@@ -158,6 +182,100 @@ pub async fn run_suite(
 
     print_summary_table(&suite.name, &results);
     Ok(results)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedRollout {
+    pub result: BenchRunResult,
+    pub repl_mode: ReplMode,
+    pub instructions: String,
+    pub items: Vec<ContextItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SftExportStats {
+    pub rollouts_scanned: usize,
+    pub exported: usize,
+    pub skipped_failed: usize,
+    pub skipped_max_rounds: usize,
+    pub skipped_empty: usize,
+}
+
+/// Convert saved rollout JSON files from `rollouts_dir` into standard OpenAI/ChatML SFT JSONL
+/// (`{"messages": [...], "tools": [...], "metadata": {...}}`) ready for Unsloth / TRL / Axolotl.
+pub fn export_sft_dataset(
+    rollouts_dir: &Path,
+    out_path: &Path,
+    only_passed: bool,
+    max_rounds: Option<usize>,
+) -> Result<SftExportStats> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(rollouts_dir)
+        .with_context(|| format!("failed reading rollouts dir {}", rollouts_dir.display()))?
+        .flatten()
+    {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("json") {
+            files.push(p);
+        }
+    }
+    files.sort();
+
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut out_file = std::fs::File::create(out_path)
+        .with_context(|| format!("failed creating SFT output {}", out_path.display()))?;
+
+    let mut stats = SftExportStats::default();
+    for path in files {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(rollout) = serde_json::from_str::<SavedRollout>(&raw) else {
+            continue;
+        };
+        stats.rollouts_scanned += 1;
+        if only_passed && (!rollout.result.passed || rollout.result.error.is_some()) {
+            stats.skipped_failed += 1;
+            continue;
+        }
+        if let Some(cap) = max_rounds {
+            if rollout.result.timing.inspection_rounds > cap {
+                stats.skipped_max_rounds += 1;
+                continue;
+            }
+        }
+        let messages = context_items_to_chat_messages(&rollout.instructions, &rollout.items);
+        let has_assistant = messages
+            .iter()
+            .any(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"));
+        if !has_assistant {
+            stats.skipped_empty += 1;
+            continue;
+        }
+        let record = json!({
+            "messages": messages,
+            "tools": chat_completions_tools_schema(rollout.repl_mode),
+            "metadata": {
+                "task_id": rollout.result.task_id,
+                "runner": rollout.result.runner,
+                "model": rollout.result.model,
+                "prompt_profile": rollout.result.prompt_profile,
+                "passed": rollout.result.passed,
+                "inspection_rounds": rollout.result.timing.inspection_rounds,
+                "repl_calls": rollout.result.repl_calls,
+                "usage": rollout.result.usage,
+                "truncation_stats": rollout.result.truncation_stats,
+                "timing": rollout.result.timing,
+            }
+        });
+        let line = serde_json::to_string(&record)?;
+        writeln!(out_file, "{line}")?;
+        stats.exported += 1;
+    }
+
+    Ok(stats)
 }
 
 fn materialize_task(workdir: &Path, task: &BenchTask) -> Result<()> {
@@ -284,6 +402,7 @@ async fn run_seffle_task(
     profile: PromptProfile,
     base_config: &SeffleConfig,
     model: Arc<dyn ModelClient>,
+    save_rollouts_dir: Option<&Path>,
 ) -> BenchRunResult {
     let runner_label = if profile == PromptProfile::Default {
         format!("seffle:{}", mode.as_str())
@@ -299,14 +418,16 @@ async fn run_seffle_task(
     let outcome = async {
         let mut session = AgentSession::create(cfg, model).await?;
         let res = session.run_prompt(&task.prompt, None).await;
+        let instructions = session.instructions().to_string();
+        let items = session.context_items().await;
         session.shutdown().await;
-        res
+        res.map(|summary| (summary, instructions, items))
     }
     .await;
     let wall_ms = started.elapsed().as_millis() as u64;
 
     match outcome {
-        Ok(summary) => {
+        Ok((summary, instructions, items)) => {
             let (verify_ok, verify_output, review) = evaluate_task_outcome(
                 workdir,
                 task,
@@ -314,7 +435,7 @@ async fn run_seffle_task(
                 base_config.sandbox_mode,
             )
             .await;
-            BenchRunResult {
+            let result = BenchRunResult {
                 task_id: task.id.clone(),
                 runner: runner_label,
                 model: base_config.model.clone(),
@@ -333,7 +454,25 @@ async fn run_seffle_task(
                 truncation_stats: summary.truncation_stats,
                 timing: summary.timing,
                 review,
+            };
+            if let Some(dir) = save_rollouts_dir {
+                let fname = format!(
+                    "{}__{}__{}.json",
+                    task.id,
+                    result.runner.replace([':', '+'], "_"),
+                    uuid::Uuid::new_v4().simple()
+                );
+                let saved = SavedRollout {
+                    result: result.clone(),
+                    repl_mode: mode,
+                    instructions,
+                    items,
+                };
+                if let Ok(json_str) = serde_json::to_string_pretty(&saved) {
+                    let _ = std::fs::write(dir.join(fname), json_str);
+                }
             }
+            result
         }
         Err(e) => BenchRunResult {
             task_id: task.id.clone(),
@@ -780,6 +919,90 @@ mod tests {
             r#"{"findings":[{"file":"src/app.js","summary":"imagined issue"}]}"#,
         );
         assert_eq!(clean_fp.false_alarms, 1);
+    }
+
+    #[test]
+    fn export_sft_filters_failed_and_writes_chatml_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let rollouts = dir.path().join("rollouts");
+        std::fs::create_dir_all(&rollouts).unwrap();
+
+        let mk = |task_id: &str, passed: bool, rounds: usize| SavedRollout {
+            result: BenchRunResult {
+                task_id: task_id.to_string(),
+                runner: "seffle:python".to_string(),
+                model: "gpt-6.2-sol".to_string(),
+                reasoning_effort: None,
+                prompt_profile: "default".to_string(),
+                passed,
+                verify_passed: Some(passed),
+                wall_ms: 100,
+                steps: rounds + 1,
+                repl_calls: rounds,
+                rewinds: 0,
+                usage: TokenUsage::default(),
+                verify_output: String::new(),
+                error: None,
+                compaction_events: Vec::new(),
+                truncation_stats: OutputTruncationStats::default(),
+                timing: TimingBreakdown {
+                    inspection_rounds: rounds,
+                    ..Default::default()
+                },
+                review: None,
+            },
+            repl_mode: ReplMode::Python,
+            instructions: "You are Seffle.".to_string(),
+            items: vec![
+                ContextItem::user_text("Fix math.py"),
+                ContextItem::ToolCall {
+                    call_id: "c1".into(),
+                    name: "repl".into(),
+                    code: "edit('math.py', 'a', 'b')".into(),
+                    is_custom: false,
+                    raw_arguments: None,
+                },
+                ContextItem::tool_result("c1", "ok", false),
+                ContextItem::assistant_text("Fixed."),
+            ],
+        };
+
+        std::fs::write(
+            rollouts.join("r1_pass.json"),
+            serde_json::to_string(&mk("t1", true, 2)).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            rollouts.join("r2_fail.json"),
+            serde_json::to_string(&mk("t2", false, 2)).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            rollouts.join("r3_too_many.json"),
+            serde_json::to_string(&mk("t3", true, 12)).unwrap(),
+        )
+        .unwrap();
+
+        let out_jsonl = dir.path().join("sft.jsonl");
+        let stats = export_sft_dataset(&rollouts, &out_jsonl, true, Some(6)).unwrap();
+        assert_eq!(stats.rollouts_scanned, 3);
+        assert_eq!(stats.exported, 1);
+        assert_eq!(stats.skipped_failed, 1);
+        assert_eq!(stats.skipped_max_rounds, 1);
+
+        let lines: Vec<String> = std::fs::read_to_string(&out_jsonl)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(lines.len(), 1);
+        let row: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(row["metadata"]["task_id"], "t1");
+        assert_eq!(row["tools"][0]["function"]["name"], "repl");
+        assert_eq!(row["messages"][0]["role"], "system");
+        assert_eq!(row["messages"][2]["role"], "assistant");
+        assert_eq!(row["messages"][3]["role"], "tool");
+        assert_eq!(row["messages"][4]["role"], "assistant");
     }
 
     #[cfg(unix)]
