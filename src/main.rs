@@ -690,6 +690,32 @@ fn run_doctor(cfg: &SeffleConfig) {
     #[cfg(unix)]
     println!("  pty(script) : {}", check_bin("script", &["--version"]));
     println!("  sandbox     : {}", seffle::sandbox::backend_status());
+    let instructions = seffle::prompt::discover_instruction_files(&cfg.cwd);
+    println!(
+        "  instructions: {}",
+        if instructions.is_empty() {
+            "(none discovered)".to_string()
+        } else {
+            instructions
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    );
+    let skills = seffle::prompt::discover_skills(&cfg.cwd);
+    println!(
+        "  skills      : {}",
+        if skills.is_empty() {
+            "(none discovered)".to_string()
+        } else {
+            skills
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    );
     println!(
         "  mcp_servers : {}",
         if cfg.mcp_servers.is_empty() {

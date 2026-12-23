@@ -26,7 +26,7 @@ The model gets a single `repl` tool (configurable as standard JSON `function` or
 ## 4. Lazy Per-Session MCP-as-Code (`src/mcp.rs`)
 
 - Full generic MCP support across **stdio**, **Streamable HTTP (`2025-03-26`)**, and **legacy SSE** transports with `~/.seffle/mcp.json` auto-discovery, opt-in `--trust-repo-mcp` for repo `.mcp.json`, and ACP `mcpServers` passthrough.
-- Servers are scoped per session and connected **lazily on first use** (zero startup penalty when untouched), exposing tools, resources, and prompts as native REPL functions (`mcp.<server>.<tool>(...)`) with zero JSON schemas injected into the model prompt.
+- **Zero-Schema MCP & Progressive-Disclosure Skills (`src/mcp.rs`, `src/prompt.rs`)**: Servers are scoped per session and connected **lazily on first use** (zero startup penalty when untouched), exposing tools, resources, and prompts as native REPL functions (`mcp.<server>.<tool>(...)`) with zero JSON schemas injected into the model prompt. Project instructions (`AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`) cascade from user home and git root down to `cwd`, and `SKILL.md` Agent Skills are indexed compactly in deterministic sorted order (preserving KV-cache prefix stability) and read on demand via `read()`.
 
 ## 5. Unified Daemon Core, Session Journal & Protocols (`src/daemon.rs`, `src/server/`)
 
