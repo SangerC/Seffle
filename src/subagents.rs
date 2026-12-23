@@ -148,12 +148,12 @@ impl SubagentSupervisor {
             } else {
                 base_cfg.cwd.join(c)
             };
+            let resolved = crate::workspace::resolve_canonical_lexical(&candidate);
             if base_cfg.sandbox_mode.is_confined() {
                 let root = base_cfg
                     .cwd
                     .canonicalize()
                     .unwrap_or_else(|_| base_cfg.cwd.clone());
-                let resolved = crate::workspace::resolve_canonical_lexical(&candidate);
                 if !resolved.starts_with(&root) {
                     bail!(
                         "sandbox policy denied subagent cwd outside workspace root ({}): {}",
@@ -162,7 +162,8 @@ impl SubagentSupervisor {
                     );
                 }
             }
-            child_cfg.cwd = candidate;
+            // Store the verified canonical path so a later symlink swap cannot escalate confinement.
+            child_cfg.cwd = resolved;
         }
         if let Some(m) = model_override {
             child_cfg.context_limit_tokens = model_context_limit(&m);

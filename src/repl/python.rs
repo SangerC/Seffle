@@ -66,6 +66,9 @@ impl PythonRepl {
     async fn respawn(&mut self) -> Result<()> {
         let pid = self.child.id();
         crate::jobs::terminate_process_tree(pid, &mut self.child).await;
+        if let Some(dir) = &self.scratch_dir {
+            let _ = crate::sandbox::ensure_private_dir(dir);
+        }
         let (child, stdin, lines) = spawn_python_worker(
             &self.cwd,
             self.trust_repo_env,
@@ -709,9 +712,49 @@ try:\n    open({blocked:?}, 'w').write('mutate')\n    wrote = True\nexcept Permi
             inside = inside_file.display().to_string(),
             blocked = ws.path().join("ro_blocked.txt").display().to_string(),
         );
-        let ro_res = ro_repl.eval(&ro_code, 5000, bridge).await.unwrap();
+        let ro_res = ro_repl.eval(&ro_code, 5000, bridge.clone()).await.unwrap();
         assert!(ro_res.error.is_none(), "ro err: {:?}", ro_res.error);
         assert_eq!(ro_res.value.as_deref(), Some("('ok', False)"));
         assert!(!ws.path().join("ro_blocked.txt").exists());
+
+        // 4. Bash ReadOnly: planting a symlink in `$SEFFLE_OUT` MUST fail and NEVER overwrite outside!
+        let bash_target = outside.path().join("victim.txt");
+        std::fs::write(&bash_target, "UNTOUCHED").unwrap();
+        let mut ro_bash =
+            crate::repl::bash::BashRepl::spawn_with_opts(ws.path(), false, SandboxMode::ReadOnly)
+                .await
+                .unwrap();
+        let bash_attack = format!(
+            "ln -sf '{}' \"$SEFFLE_OUT/0.txt\" 2>/dev/null; echo PWNED",
+            bash_target.display()
+        );
+        let b_res = ro_bash.eval(&bash_attack, 5000, bridge).await.unwrap();
+        assert!(b_res.stdout.contains("PWNED"));
+        assert_eq!(
+            std::fs::read_to_string(&bash_target).unwrap(),
+            "UNTOUCHED",
+            "Bash $SEFFLE_OUT symlink escape must be blocked!"
+        );
+
+        // 5. PTY job under WorkspaceWrite succeeds (O_PATH /dev/ptmx + /dev/tty rules work!)
+        if Path::new("/usr/bin/script").is_file() {
+            let pty_out = jobs
+                .run_command("echo PTY_OK".to_string(), 5000, None, true)
+                .await
+                .unwrap();
+            assert!(pty_out.completed, "pty job failed: {pty_out:?}");
+            assert!(!pty_out.running);
+            assert!(pty_out.log_path.is_none(), "reaped job must not expose deleted log_path");
+            assert!(pty_out.stdout.contains("PTY_OK"), "pty stdout: {:?}", pty_out.stdout);
+        }
+
+        // 6. `kill_on_timeout=true` reports `running=false`, `completed=false`, `log_path=None`.
+        let killed = jobs
+            .run_command_opts("sleep 10".to_string(), 150, None, false, true, None)
+            .await
+            .unwrap();
+        assert!(!killed.completed);
+        assert!(!killed.running, "killed job must report running=false: {killed:?}");
+        assert!(killed.log_path.is_none());
     }
 }

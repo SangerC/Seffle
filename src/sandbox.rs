@@ -1,12 +1,13 @@
 //! Fail-closed OS-level process confinement seam (inspired by `ctx.sandbox.confine`).
 //!
 //! Zero external crates:
-//! - **Linux:** Native in-kernel **Landlock LSM** (`landlock_create_ruleset`, `landlock_add_rule`,
-//!   `landlock_restrict_self`) applied via `pre_exec` on the child process and irreversibly
-//!   inherited by every subprocess/grandchild it spawns. Works on Linux 5.13+ (including WSL2 and
-//!   containers) with zero external binaries.
-//! - **macOS:** Native XNU **Seatbelt** (`/usr/bin/sandbox-exec`) with parameterized SBPL rules
-//!   (`-D W0=<canonical_path>`) irreversibly inherited by every child process.
+//! - **Linux (6.2+, Landlock ABI ≥ 3):** Native in-kernel **Landlock LSM**
+//!   (`landlock_create_ruleset`, `landlock_add_rule`, `landlock_restrict_self`) applied via
+//!   `pre_exec` on the child process and irreversibly inherited by every subprocess/grandchild it
+//!   spawns. Requires ABI ≥ 3 so `FS_TRUNCATE` is enforced alongside write restrictions.
+//! - **macOS:** Native XNU **Seatbelt** (`/usr/bin/sandbox-exec`) with a deny-by-default
+//!   (`(deny default)`) parameterized SBPL profile (`-D W0=<canonical_path>`) irreversibly
+//!   inherited by every child process.
 //! - **Fail-closed:** When `SandboxMode::WorkspaceWrite` or `SandboxMode::ReadOnly` is requested
 //!   and the host OS cannot enforce confinement, returns `SANDBOX_UNAVAILABLE` instead of silently
 //!   executing unconfined!
@@ -81,8 +82,13 @@ pub fn backend_status() -> String {
     #[cfg(target_os = "linux")]
     {
         let abi = linux_landlock::abi_version();
-        if abi >= 1 {
+        if abi >= 3 {
             return format!("ok (Linux Landlock ABI v{abi})");
+        }
+        if abi >= 1 {
+            return format!(
+                "unavailable (Linux Landlock ABI v{abi} lacks FS_TRUNCATE; requires ABI >= 3 / Linux 6.2+)"
+            );
         }
         return "unavailable (Linux kernel lacks Landlock LSM)".to_string();
     }
@@ -95,7 +101,7 @@ pub fn backend_status() -> String {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        "unavailable (OS sandbox supported on Linux Landlock 5.13+ and macOS Seatbelt)".to_string()
+        "unavailable (OS sandbox supported on Linux 6.2+ Landlock and macOS Seatbelt)".to_string()
     }
 }
 
@@ -104,13 +110,48 @@ pub fn backend_status() -> String {
 /// for Seatbelt vnode matching.
 pub fn make_private_scratch_dir(prefix: &str) -> Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&dir)?;
+    ensure_private_dir(&dir)?;
+    Ok(std::fs::canonicalize(&dir).unwrap_or(dir))
+}
+
+/// Ensure a private `0700` directory exists (used by `make_private_scratch_dir` and self-healing
+/// REPL respawns if confined code deleted its own `$TMPDIR`).
+pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    Ok(std::fs::canonicalize(&dir).unwrap_or(dir))
+    Ok(())
+}
+
+/// Write a host-owned file safely without following symlinks (`O_NOFOLLOW` on Linux/macOS).
+pub fn write_file_nofollow(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        opts.custom_flags(0o400000); // O_NOFOLLOW
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        opts.custom_flags(0o100000); // O_NOFOLLOW
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100); // O_NOFOLLOW
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(content)?;
+    Ok(())
 }
 
 /// Build a `tokio::process::Command` with fail-closed OS confinement applied.
@@ -150,6 +191,7 @@ where
             required_writable.push(cwd.to_path_buf());
         }
         if let Some(scratch) = scratch_dir {
+            ensure_private_dir(scratch)?;
             let canon = std::fs::canonicalize(scratch).unwrap_or_else(|_| scratch.to_path_buf());
             cmd.env("TMPDIR", &canon);
             required_writable.push(canon);
@@ -160,6 +202,8 @@ where
         let optional_writable = vec![
             PathBuf::from("/dev/null"),
             PathBuf::from("/dev/zero"),
+            PathBuf::from("/dev/tty"),
+            PathBuf::from("/dev/ptmx"),
             PathBuf::from("/dev/pts"),
         ];
         let ruleset = linux_landlock::build_ruleset(&required_writable, &optional_writable)?;
@@ -194,6 +238,7 @@ where
         }
         let mut tmpdir_env: Option<PathBuf> = None;
         if let Some(scratch) = scratch_dir {
+            ensure_private_dir(scratch)?;
             let canon = std::fs::canonicalize(scratch)?;
             let is_dir = std::fs::metadata(&canon)?.is_dir();
             tmpdir_env = Some(canon.clone());
@@ -224,30 +269,46 @@ where
     {
         let _ = (program, args, cwd, scratch_dir, extra_writable);
         bail!(
-            "SANDBOX_UNAVAILABLE: OS-level `--sandbox {}` requires Linux Landlock (5.13+) or macOS Seatbelt. Run inside Linux/WSL2, macOS, or a container, or omit `--sandbox`.",
+            "SANDBOX_UNAVAILABLE: OS-level `--sandbox {}` requires Linux Landlock (6.2+, ABI >= 3) or macOS Seatbelt. Run inside Linux/WSL2, macOS, or a container, or omit `--sandbox`.",
             mode.as_str()
         );
     }
 }
 
-/// Pure Seatbelt SBPL profile + `-D` parameter builder.
+/// Pure deny-by-default Seatbelt SBPL profile + `-D` parameter builder.
 /// Compiled on all platforms so its output is unit-tested everywhere (including Linux CI).
 ///
-/// Security model (mirrors Linux Landlock):
-/// - `(allow default)` keeps read/exec/IPC/Mach/sysctl working reliably for compilers, Python,
-///   Node, git, and Xcode tools.
-/// - `(deny file-write*)` blocks all filesystem mutations globally.
-/// - Specific `(allow file-write* ...)` clauses re-enable writes ONLY to standard stdio/PTY
-///   devices and the exact canonicalized writable paths passed via `-D W{i}=<path>`.
-/// - Paths are bound via `-D` parameters (`(param "W{i}")`) rather than interpolated into SBPL
-///   source, making arbitrary characters (spaces, quotes, parentheses, backslashes) in directory
-///   names immune to SBPL injection.
+/// Security model:
+/// - `(deny default)` blocks Mach/XPC escapes (`cfprefsd`/`defaults write`, `launchservicesd`/
+///   `open`, `launchd`, AppleEvents/`osascript`) and all unpermitted filesystem writes.
+/// - Explicitly permits process execution/forking, reads, sysctls, PTYs, POSIX shared memory,
+///   minimal core runtime Mach services, and outbound/loopback networking (matching Linux
+///   Landlock's filesystem-write confinement scope).
+/// - Paths are bound via `-D W{i}=<canonical_path>` (`(param "W{i}")`) rather than interpolated
+///   into SBPL source, making quotes, spaces, and parens in paths immune to SBPL injection.
 #[allow(dead_code)]
 fn build_macos_seatbelt_profile(writable_paths: &[(PathBuf, bool)]) -> Result<(String, Vec<String>)> {
     let mut profile = String::from(
         "(version 1)\n\
-         (allow default)\n\
-         (deny file-write*)\n\
+         (deny default)\n\
+         (allow process-exec)\n\
+         (allow process-fork)\n\
+         (allow process-info* (target same-sandbox))\n\
+         (allow signal (target same-sandbox))\n\
+         (allow sysctl-read)\n\
+         (allow file-read*)\n\
+         (allow file-ioctl)\n\
+         (allow pseudo-tty)\n\
+         (allow ipc-posix-shm*)\n\
+         (allow network*)\n\
+         (allow mach-lookup\n\
+           (global-name \"com.apple.system.logger\")\n\
+           (global-name \"com.apple.system.notification_center\")\n\
+           (global-name \"com.apple.SystemConfiguration.configd\")\n\
+           (global-name \"com.apple.SecurityServer\")\n\
+           (global-name \"com.apple.trustd.agent\")\n\
+           (global-name \"com.apple.CoreServices.coreservicesd\")\n\
+         )\n\
          (allow file-write*\n\
            (literal \"/dev/null\")\n\
            (literal \"/dev/zero\")\n\
@@ -279,18 +340,24 @@ fn build_macos_seatbelt_profile(writable_paths: &[(PathBuf, bool)]) -> Result<(S
 #[cfg(target_os = "linux")]
 mod linux_landlock {
     use anyhow::{Result, bail};
+    use std::ffi::{CString, c_char, c_int, c_long, c_ulong};
     use std::fs::File;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{AsRawFd, FromRawFd};
     use std::path::PathBuf;
 
     // Identical Linux syscall numbers on x86_64 and aarch64.
-    const SYS_LANDLOCK_CREATE_RULESET: i64 = 444;
-    const SYS_LANDLOCK_ADD_RULE: i64 = 445;
-    const SYS_LANDLOCK_RESTRICT_SELF: i64 = 446;
+    const SYS_LANDLOCK_CREATE_RULESET: c_long = 444;
+    const SYS_LANDLOCK_ADD_RULE: c_long = 445;
+    const SYS_LANDLOCK_RESTRICT_SELF: c_long = 446;
 
-    const PR_SET_NO_NEW_PRIVS: i32 = 38;
+    const PR_SET_NO_NEW_PRIVS: c_int = 38;
     const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
     const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+
+    // Identical on Linux x86_64 and aarch64.
+    const O_PATH: c_int = 0o10000000;
+    const O_CLOEXEC: c_int = 0o2000000;
 
     const FS_EXECUTE: u64 = 1 << 0;
     const FS_WRITE_FILE: u64 = 1 << 1;
@@ -323,9 +390,16 @@ mod linux_landlock {
     }
 
     unsafe extern "C" {
-        fn syscall(num: i64, ...) -> i64;
-        fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
-        fn close(fd: i32) -> i32;
+        fn syscall(num: c_long, ...) -> c_long;
+        fn prctl(
+            option: c_int,
+            arg2: c_ulong,
+            arg3: c_ulong,
+            arg4: c_ulong,
+            arg5: c_ulong,
+        ) -> c_int;
+        fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
     }
 
     pub fn abi_version() -> i64 {
@@ -334,8 +408,8 @@ mod linux_landlock {
                 SYS_LANDLOCK_CREATE_RULESET,
                 0usize,
                 0usize,
-                LANDLOCK_CREATE_RULESET_VERSION as u64,
-            )
+                LANDLOCK_CREATE_RULESET_VERSION as c_ulong,
+            ) as i64
         }
     }
 
@@ -344,13 +418,13 @@ mod linux_landlock {
         optional_writable: &[PathBuf],
     ) -> Result<File> {
         let abi = abi_version();
-        if abi < 1 {
+        if abi < 3 {
             bail!(
-                "SANDBOX_UNAVAILABLE: Linux Landlock LSM is not enabled in this kernel (abi={abi})"
+                "SANDBOX_UNAVAILABLE: Linux Landlock ABI >= 3 (Linux 6.2+, required for FS_TRUNCATE) is not enabled in this kernel (abi={abi})"
             );
         }
 
-        let mut handled: u64 = FS_EXECUTE
+        let handled: u64 = FS_EXECUTE
             | FS_WRITE_FILE
             | FS_READ_FILE
             | FS_READ_DIR
@@ -362,13 +436,9 @@ mod linux_landlock {
             | FS_MAKE_SOCK
             | FS_MAKE_FIFO
             | FS_MAKE_BLOCK
-            | FS_MAKE_SYM;
-        if abi >= 2 {
-            handled |= FS_REFER;
-        }
-        if abi >= 3 {
-            handled |= FS_TRUNCATE;
-        }
+            | FS_MAKE_SYM
+            | FS_REFER
+            | FS_TRUNCATE;
 
         let attr = LandlockRulesetAttr {
             handled_access_fs: handled,
@@ -407,7 +477,7 @@ mod linux_landlock {
             add_path_rule(ruleset.as_raw_fd(), canon, access)?;
         }
 
-        // 3. Best-effort write rules for standard device nodes (`/dev/null`, `/dev/zero`, `/dev/pts`).
+        // 3. Best-effort write rules for standard device nodes (`/dev/null`, `/dev/ptmx`, `/dev/tty`, etc.).
         for p in optional_writable {
             let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
             let Ok(meta) = std::fs::metadata(&canon) else {
@@ -425,7 +495,15 @@ mod linux_landlock {
     }
 
     fn add_path_rule(ruleset_fd: i32, path: PathBuf, allowed_access: u64) -> Result<()> {
-        let f = File::open(&path)?;
+        let c_path = CString::new(path.as_os_str().as_bytes())?;
+        // Open with `O_PATH | O_CLOEXEC` so device nodes like `/dev/ptmx` and `/dev/tty` can be
+        // referenced in Landlock rules without allocating a live PTY or failing with `ENXIO`.
+        let raw_fd = unsafe { open(c_path.as_ptr(), O_PATH | O_CLOEXEC) };
+        if raw_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            bail!("open(O_PATH) failed for '{}': {err}", path.display());
+        }
+        let f = unsafe { File::from_raw_fd(raw_fd) };
         let rule = LandlockPathBeneathAttr {
             allowed_access,
             parent_fd: f.as_raw_fd(),
@@ -433,8 +511,8 @@ mod linux_landlock {
         let rc = unsafe {
             syscall(
                 SYS_LANDLOCK_ADD_RULE,
-                ruleset_fd as i64,
-                LANDLOCK_RULE_PATH_BENEATH as u64,
+                ruleset_fd as c_long,
+                LANDLOCK_RULE_PATH_BENEATH as c_ulong,
                 &rule as *const LandlockPathBeneathAttr,
                 0u64,
             )
@@ -455,7 +533,7 @@ mod linux_landlock {
         if rc1 != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let rc2 = unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd as i64, 0u64) };
+        let rc2 = unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd as c_long, 0u64) };
         if rc2 != 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -488,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_seatbelt_profile_uses_parameterized_rules_and_rejects_nul() {
+    fn macos_seatbelt_profile_uses_deny_default_parameterized_rules_and_rejects_nul() {
         let (profile, params) = build_macos_seatbelt_profile(&[
             (PathBuf::from("/Users/dev/My \"Weird\" (Repo)"), true),
             (PathBuf::from("/private/var/folders/ab/tmp/seffle-py-1"), true),
@@ -496,7 +574,10 @@ mod tests {
         ])
         .unwrap();
 
-        assert!(profile.starts_with("(version 1)\n(allow default)\n(deny file-write*)\n"));
+        assert!(profile.starts_with("(version 1)\n(deny default)\n"));
+        assert!(!profile.contains("(allow default)"));
+        assert!(!profile.contains("cfprefsd"));
+        assert!(!profile.contains("launchservicesd"));
         assert!(profile.contains("(literal \"/dev/null\")"));
         assert!(profile.contains("(subpath (param \"W0\"))"));
         assert!(profile.contains("(subpath (param \"W1\"))"));

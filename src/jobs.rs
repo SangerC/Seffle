@@ -48,13 +48,14 @@ pub struct JobSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunOutput {
     pub completed: bool,
+    pub running: bool,
     pub cancelled: bool,
     pub job_id: String,
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub elapsed_ms: u64,
-    pub log_path: String,
+    pub log_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -461,35 +462,37 @@ impl JobSupervisor {
         }
 
         let (stdout, stderr) = self.output(&snap.id).await.unwrap_or_default();
-        let (completed, exit_code, log_path) = {
+        let (completed, running, exit_code, raw_log_path) = {
             if let Some(entry) = self.jobs.read().await.get(&snap.id).cloned() {
                 let g = entry.lock().await;
-                let (c, code) = match g.status {
-                    JobStatus::Exited { code } => (true, code),
-                    JobStatus::Killed => (false, None),
-                    JobStatus::Running => (false, None),
+                let (c, r, code) = match g.status {
+                    JobStatus::Exited { code } => (true, false, code),
+                    JobStatus::Killed => (false, false, None),
+                    JobStatus::Running => (false, true, None),
                 };
-                (c, code, g.stdout_log_path.display().to_string())
+                (c, r, code, Some(g.stdout_log_path.display().to_string()))
             } else {
-                (false, None, String::new())
+                (false, false, None, None)
             }
         };
 
         guard.armed = false;
+        let should_reap = completed || cancelled || kill_on_timeout;
         // Auto-reap completed or killed ephemeral jobs so `jobs.list()` stays clean!
-        if completed || cancelled || kill_on_timeout {
+        if should_reap {
             self.reap(&snap.id).await;
         }
 
         Ok(RunOutput {
             completed,
+            running: running && !should_reap,
             cancelled,
             job_id: snap.id,
             exit_code,
             stdout,
             stderr,
             elapsed_ms: start.elapsed().as_millis() as u64,
-            log_path,
+            log_path: if should_reap { None } else { raw_log_path },
         })
     }
 

@@ -10,7 +10,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Mutex, RwLock, oneshot};
 use tokio::time::Duration;
 use tracing::{debug, warn};
@@ -67,6 +67,7 @@ trait McpTransport: Send + Sync {
 struct StdioTransport {
     #[allow(dead_code)]
     child: Mutex<Child>,
+    scratch_dir: Option<PathBuf>,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
     alive: Arc<AtomicBool>,
@@ -77,6 +78,9 @@ struct StdioTransport {
 impl Drop for StdioTransport {
     fn drop(&mut self) {
         self.reader_task.abort();
+        if let Some(dir) = &self.scratch_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -86,6 +90,7 @@ impl StdioTransport {
         args: &[String],
         env: &HashMap<String, String>,
         cwd: Option<&Path>,
+        sandbox_mode: crate::sandbox::SandboxMode,
     ) -> Result<Self> {
         let norm_cmd = normalize_wsl_path_if_needed(command);
         let norm_args: Vec<String> = args
@@ -93,8 +98,22 @@ impl StdioTransport {
             .map(|a| normalize_wsl_path_if_needed(a))
             .collect();
 
-        let mut cmd = Command::new(&norm_cmd);
-        cmd.args(&norm_args);
+        let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let effective_cwd = cwd.unwrap_or(&fallback_cwd);
+        let scratch_dir = if sandbox_mode.is_confined() {
+            Some(crate::sandbox::make_private_scratch_dir("seffle-mcp")?)
+        } else {
+            None
+        };
+
+        let (mut cmd, _sb_guard) = crate::sandbox::confined_command(
+            &norm_cmd,
+            &norm_args,
+            effective_cwd,
+            scratch_dir.as_deref(),
+            &[],
+            sandbox_mode,
+        )?;
         // Scrub harness LLM/daemon secrets from child MCP server environments by default;
         // explicit entries in the server's `env` map applied right after still work if intended.
         for key in crate::config::SCRUBBED_CHILD_ENV_KEYS {
@@ -170,6 +189,7 @@ impl StdioTransport {
 
         Ok(Self {
             child: Mutex::new(child),
+            scratch_dir,
             stdin,
             pending,
             alive,
@@ -676,10 +696,14 @@ struct ConnectedMcpServer {
 }
 
 impl ConnectedMcpServer {
-    async fn connect(cfg: &McpServerConfig, cwd: Option<&Path>) -> Result<Self> {
+    async fn connect(
+        cfg: &McpServerConfig,
+        cwd: Option<&Path>,
+        sandbox_mode: crate::sandbox::SandboxMode,
+    ) -> Result<Self> {
         let transport: Box<dyn McpTransport> = match &cfg.transport {
             McpTransportConfig::Stdio { command, args, env } => {
-                Box::new(StdioTransport::spawn(command, args, env, cwd).await?)
+                Box::new(StdioTransport::spawn(command, args, env, cwd, sandbox_mode).await?)
             }
             McpTransportConfig::Http { url, headers } => {
                 Box::new(StreamableHttpTransport::new(url.clone(), headers.clone())?)
@@ -899,6 +923,7 @@ fn normalize_wsl_path_if_needed(raw: &str) -> String {
 #[derive(Clone, Default)]
 pub struct McpManager {
     cwd: Option<PathBuf>,
+    sandbox_mode: crate::sandbox::SandboxMode,
     configs: Arc<RwLock<HashMap<String, McpServerConfig>>>,
     alias_to_name: Arc<RwLock<HashMap<String, String>>>,
     connected: Arc<RwLock<HashMap<String, Arc<ConnectedMcpServer>>>>,
@@ -909,10 +934,26 @@ impl McpManager {
     /// Register MCP server configs lazily (connections are established on first access, or
     /// eagerly via `connect_all()` when desired).
     pub fn register_lazy(configs: &[McpServerConfig]) -> Self {
-        Self::register_lazy_in_cwd(configs, None)
+        Self::register_lazy_in_cwd_with_sandbox(
+            configs,
+            None,
+            crate::sandbox::SandboxMode::DangerFullAccess,
+        )
     }
 
     pub fn register_lazy_in_cwd(configs: &[McpServerConfig], cwd: Option<PathBuf>) -> Self {
+        Self::register_lazy_in_cwd_with_sandbox(
+            configs,
+            cwd,
+            crate::sandbox::SandboxMode::DangerFullAccess,
+        )
+    }
+
+    pub fn register_lazy_in_cwd_with_sandbox(
+        configs: &[McpServerConfig],
+        cwd: Option<PathBuf>,
+        sandbox_mode: crate::sandbox::SandboxMode,
+    ) -> Self {
         let mut cfg_map = HashMap::new();
         let mut alias_map = HashMap::new();
         for c in configs {
@@ -921,6 +962,7 @@ impl McpManager {
         }
         Self {
             cwd,
+            sandbox_mode,
             configs: Arc::new(RwLock::new(cfg_map)),
             alias_to_name: Arc::new(RwLock::new(alias_map)),
             connected: Arc::new(RwLock::new(HashMap::new())),
@@ -986,7 +1028,9 @@ impl McpManager {
             .get(&canonical)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("MCP config missing for '{canonical}'"))?;
-        let conn = Arc::new(ConnectedMcpServer::connect(&cfg, self.cwd.as_deref()).await?);
+        let conn = Arc::new(
+            ConnectedMcpServer::connect(&cfg, self.cwd.as_deref(), self.sandbox_mode).await?,
+        );
         self.connected.write().await.insert(canonical, conn.clone());
         Ok(conn)
     }

@@ -98,6 +98,10 @@ struct Cli {
     #[arg(long)]
     cwd: Option<PathBuf>,
 
+    /// Explicit trusted ancestor root for hierarchical `AGENTS.md` / `SKILL.md` discovery across multi-repo workspaces
+    #[arg(long, env = "SEFFLE_INSTRUCTION_ROOT")]
+    instruction_root: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -210,7 +214,7 @@ impl ModelClient for MultiProviderClient {
     }
 }
 
-fn build_config(cli: &Cli) -> SeffleConfig {
+fn build_config(cli: &Cli) -> Result<SeffleConfig> {
     let mut cfg = SeffleConfig::default();
     cfg.provider = cli.provider;
     cfg.model = cli.model.clone();
@@ -230,12 +234,26 @@ fn build_config(cli: &Cli) -> SeffleConfig {
         cfg.journal_dir = None;
     }
     if let Some(cwd) = &cli.cwd {
-        cfg.cwd = cwd.clone();
+        let abs = if cwd.is_absolute() {
+            cwd.clone()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(cwd)
+        };
+        cfg.cwd = std::fs::canonicalize(&abs).unwrap_or(abs);
+    } else if let Ok(canon) = std::fs::canonicalize(&cfg.cwd) {
+        cfg.cwd = canon;
+    }
+    cfg.instruction_root = cli.instruction_root.clone().or(cfg.instruction_root);
+    if let Some(root) = &cfg.instruction_root {
+        let validated = seffle::prompt::resolve_instruction_root(&cfg.cwd, Some(root))?;
+        cfg.instruction_root = Some(validated);
     }
     cfg.explicit_mcp_config = cli.mcp_config.clone();
     cfg.mcp_servers =
         discover_mcp_servers_opts(&cfg.cwd, cli.mcp_config.as_deref(), cfg.trust_repo_mcp);
-    cfg
+    Ok(cfg)
 }
 
 fn build_model(cfg: &SeffleConfig) -> Result<Arc<dyn ModelClient>> {
@@ -302,7 +320,7 @@ async fn main() -> Result<()> {
         return run_bridge_call(&method, payload.as_deref(), patch_stdin, &args).await;
     }
 
-    let cfg = build_config(&cli);
+    let cfg = build_config(&cli)?;
 
     match cli.command {
         Commands::BridgeCall { .. } => unreachable!(),
@@ -687,10 +705,23 @@ fn run_doctor(cfg: &SeffleConfig) {
     println!("  node        : {}", check_bin("node", &["--version"]));
     println!("  bash        : {}", check_bin("bash", &["--version"]));
     println!("  ripgrep(rg) : {}", check_bin("rg", &["--version"]));
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     println!("  pty(script) : {}", check_bin("script", &["--version"]));
+    #[cfg(target_os = "macos")]
+    println!(
+        "  pty(script) : {}",
+        if std::path::Path::new("/usr/bin/script").is_file() {
+            "ok (/usr/bin/script)"
+        } else {
+            "missing"
+        }
+    );
     println!("  sandbox     : {}", seffle::sandbox::backend_status());
-    let instructions = seffle::prompt::discover_instruction_files(&cfg.cwd);
+    if let Some(root) = &cfg.instruction_root {
+        println!("  instr_root  : {}", root.display());
+    }
+    let instructions =
+        seffle::prompt::discover_instruction_files_opts(&cfg.cwd, cfg.instruction_root.as_deref());
     println!(
         "  instructions: {}",
         if instructions.is_empty() {
@@ -703,7 +734,7 @@ fn run_doctor(cfg: &SeffleConfig) {
                 .join(", ")
         }
     );
-    let skills = seffle::prompt::discover_skills(&cfg.cwd);
+    let skills = seffle::prompt::discover_skills_opts(&cfg.cwd, cfg.instruction_root.as_deref());
     println!(
         "  skills      : {}",
         if skills.is_empty() {

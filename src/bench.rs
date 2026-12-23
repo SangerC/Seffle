@@ -1,6 +1,7 @@
 use crate::agent::AgentSession;
 use crate::config::{ReplMode, SeffleConfig};
 use crate::llm::{ModelClient, TokenUsage};
+use crate::sandbox::SandboxMode;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,7 +10,6 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchSuite {
@@ -31,13 +31,20 @@ pub struct BenchRunResult {
     pub task_id: String,
     pub runner: String,
     pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// True ONLY when the runner completed without error AND the verifier exited 0.
     pub passed: bool,
+    /// Separate verifier result (`None` when skipped due to a runner startup/execution error).
+    #[serde(default)]
+    pub verify_passed: Option<bool>,
     pub wall_ms: u64,
     pub steps: usize,
     pub repl_calls: usize,
     pub rewinds: usize,
     pub usage: TokenUsage,
     pub verify_output: String,
+    /// Runner startup/execution error, kept distinct from task verification failure.
     pub error: Option<String>,
 }
 
@@ -64,13 +71,26 @@ pub async fn run_suite(
             materialize_task(&workdir, task)?;
 
             let res = if runner == "codex" {
-                run_codex_task(&workdir, task, &base_config.model).await
+                run_codex_task(
+                    &workdir,
+                    task,
+                    &base_config.model,
+                    base_config.reasoning_effort.as_deref(),
+                    base_config.sandbox_mode,
+                )
+                .await
             } else if let Some(mode_str) = runner.strip_prefix("seffle:") {
                 let mode: ReplMode = mode_str.parse().map_err(anyhow::Error::msg)?;
                 run_seffle_task(&workdir, task, mode, base_config, model.clone()).await
             } else if runner == "seffle" {
-                run_seffle_task(&workdir, task, base_config.repl_mode, base_config, model.clone())
-                    .await
+                run_seffle_task(
+                    &workdir,
+                    task,
+                    base_config.repl_mode,
+                    base_config,
+                    model.clone(),
+                )
+                .await
             } else {
                 anyhow::bail!(
                     "unknown runner '{runner}' (expected `seffle`, `seffle:python`, `seffle:bash`, `seffle:js`, or `codex`)"
@@ -119,52 +139,101 @@ async fn run_seffle_task(
     .await;
     let wall_ms = started.elapsed().as_millis() as u64;
 
-    let (passed, verify_output) = run_verify(workdir, &task.verify_cmd).await;
-
     match outcome {
-        Ok(summary) => BenchRunResult {
-            task_id: task.id.clone(),
-            runner: runner_label,
-            model: base_config.model.clone(),
-            passed,
-            wall_ms,
-            steps: summary.steps,
-            repl_calls: summary.repl_calls,
-            rewinds: summary.rewinds,
-            usage: summary.turn_usage,
-            verify_output,
-            error: None,
-        },
+        Ok(summary) => {
+            let (verify_ok, verify_output) =
+                run_verify(workdir, &task.verify_cmd, base_config.sandbox_mode).await;
+            BenchRunResult {
+                task_id: task.id.clone(),
+                runner: runner_label,
+                model: base_config.model.clone(),
+                reasoning_effort: base_config.reasoning_effort.clone(),
+                passed: verify_ok,
+                verify_passed: Some(verify_ok),
+                wall_ms,
+                steps: summary.steps,
+                repl_calls: summary.repl_calls,
+                rewinds: summary.rewinds,
+                usage: summary.turn_usage,
+                verify_output,
+                error: None,
+            }
+        }
         Err(e) => BenchRunResult {
             task_id: task.id.clone(),
             runner: runner_label,
             model: base_config.model.clone(),
-            passed,
+            reasoning_effort: base_config.reasoning_effort.clone(),
+            // A runner startup/execution failure must NEVER count as a solve, even if initial files pass!
+            passed: false,
+            verify_passed: None,
             wall_ms,
             steps: 0,
             repl_calls: 0,
             rewinds: 0,
             usage: TokenUsage::default(),
-            verify_output,
+            verify_output: String::new(),
             error: Some(format!("{e:#}")),
         },
     }
 }
 
-async fn run_codex_task(workdir: &Path, task: &BenchTask, model: &str) -> BenchRunResult {
-    let started = Instant::now();
-    let codex_bin = std::env::var("CODEX_BIN").unwrap_or_else(|_| "codex".to_string());
+/// Build the CLI argument list for `codex exec` compatible with Codex CLI 0.179+ (which removed
+/// `--full-auto` in favor of explicit `--sandbox workspace-write`).
+fn build_codex_exec_args(
+    model: &str,
+    reasoning_effort: Option<&str>,
+    prompt: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "exec".to_string(),
+        "--sandbox".to_string(),
+        "workspace-write".to_string(),
+        "--skip-git-repo-check".to_string(),
+        "--json".to_string(),
+        "-m".to_string(),
+        model.to_string(),
+    ];
+    if let Some(effort) = reasoning_effort.filter(|s| !s.trim().is_empty()) {
+        args.push("-c".to_string());
+        args.push(format!("model_reasoning_effort=\"{}\"", effort.trim()));
+    }
+    args.push(prompt.to_string());
+    args
+}
 
-    let out = Command::new(&codex_bin)
-        .args([
-            "exec",
-            "--json",
-            "--full-auto",
-            "--skip-git-repo-check",
-            "-m",
-            model,
-            &task.prompt,
-        ])
+async fn run_codex_task(
+    workdir: &Path,
+    task: &BenchTask,
+    model: &str,
+    reasoning_effort: Option<&str>,
+    verify_sandbox: SandboxMode,
+) -> BenchRunResult {
+    let codex_bin = std::env::var("CODEX_BIN").unwrap_or_else(|_| "codex".to_string());
+    run_codex_task_with_bin(
+        &codex_bin,
+        workdir,
+        task,
+        model,
+        reasoning_effort,
+        verify_sandbox,
+    )
+    .await
+}
+
+async fn run_codex_task_with_bin(
+    codex_bin: &str,
+    workdir: &Path,
+    task: &BenchTask,
+    model: &str,
+    reasoning_effort: Option<&str>,
+    verify_sandbox: SandboxMode,
+) -> BenchRunResult {
+    let started = Instant::now();
+    let args = build_codex_exec_args(model, reasoning_effort, &task.prompt);
+
+    let out = tokio::process::Command::new(codex_bin)
+        .args(&args)
         .current_dir(workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -173,7 +242,6 @@ async fn run_codex_task(workdir: &Path, task: &BenchTask, model: &str) -> BenchR
         .await;
 
     let wall_ms = started.elapsed().as_millis() as u64;
-    let (passed, verify_output) = run_verify(workdir, &task.verify_cmd).await;
 
     match out {
         Ok(proc) => {
@@ -185,12 +253,17 @@ async fn run_codex_task(workdir: &Path, task: &BenchTask, model: &str) -> BenchR
                     if v.get("type").and_then(|t| t.as_str()) == Some("turn.completed") {
                         steps += 1;
                         if let Some(u) = v.get("usage") {
-                            let inp = u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                            let inp =
+                                u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0)
+                                    as usize;
                             let cached = u
                                 .get("cached_input_tokens")
                                 .and_then(|x| x.as_u64())
                                 .unwrap_or(0) as usize;
-                            let out_t = u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                            let out_t = u
+                                .get("output_tokens")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(0) as usize;
                             usage.input_tokens += inp;
                             usage.cached_input_tokens += cached;
                             usage.output_tokens += out_t;
@@ -199,56 +272,134 @@ async fn run_codex_task(workdir: &Path, task: &BenchTask, model: &str) -> BenchR
                     }
                 }
             }
-            let error = if !proc.status.success() {
-                Some(String::from_utf8_lossy(&proc.stderr).trim().to_string())
-            } else {
-                None
-            };
+
+            if !proc.status.success() {
+                let stderr = String::from_utf8_lossy(&proc.stderr).trim().to_string();
+                let err_msg = if stderr.is_empty() {
+                    format!(
+                        "`{codex_bin}` exited with status {}",
+                        proc.status
+                            .code()
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "signal".to_string())
+                    )
+                } else {
+                    stderr
+                };
+                return BenchRunResult {
+                    task_id: task.id.clone(),
+                    runner: "codex".to_string(),
+                    model: model.to_string(),
+                    reasoning_effort: reasoning_effort.map(ToString::to_string),
+                    passed: false,
+                    verify_passed: None,
+                    wall_ms,
+                    steps,
+                    repl_calls: 0,
+                    rewinds: 0,
+                    usage,
+                    verify_output: String::new(),
+                    error: Some(err_msg),
+                };
+            }
+
+            if steps == 0 {
+                return BenchRunResult {
+                    task_id: task.id.clone(),
+                    runner: "codex".to_string(),
+                    model: model.to_string(),
+                    reasoning_effort: reasoning_effort.map(ToString::to_string),
+                    passed: false,
+                    verify_passed: None,
+                    wall_ms,
+                    steps: 0,
+                    repl_calls: 0,
+                    rewinds: 0,
+                    usage,
+                    verify_output: String::new(),
+                    error: Some(format!(
+                        "`{codex_bin}` exited 0 without emitting a `turn.completed` event"
+                    )),
+                };
+            }
+
+            let (verify_ok, verify_output) =
+                run_verify(workdir, &task.verify_cmd, verify_sandbox).await;
             BenchRunResult {
                 task_id: task.id.clone(),
                 runner: "codex".to_string(),
                 model: model.to_string(),
-                passed,
+                reasoning_effort: reasoning_effort.map(ToString::to_string),
+                passed: verify_ok,
+                verify_passed: Some(verify_ok),
                 wall_ms,
                 steps,
                 repl_calls: 0,
                 rewinds: 0,
                 usage,
                 verify_output,
-                error,
+                error: None,
             }
         }
         Err(e) => BenchRunResult {
             task_id: task.id.clone(),
             runner: "codex".to_string(),
             model: model.to_string(),
+            reasoning_effort: reasoning_effort.map(ToString::to_string),
             passed: false,
+            verify_passed: None,
             wall_ms,
             steps: 0,
             repl_calls: 0,
             rewinds: 0,
             usage: TokenUsage::default(),
-            verify_output,
+            verify_output: String::new(),
             error: Some(format!("failed to spawn `{codex_bin}`: {e}")),
         },
     }
 }
 
-async fn run_verify(workdir: &Path, verify_cmd: &str) -> (bool, String) {
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = Command::new("powershell");
-        c.args(["-NoProfile", "-Command", verify_cmd]);
-        c
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut c = Command::new("bash");
-        c.args(["-lc", verify_cmd]);
-        c
+async fn run_verify(workdir: &Path, verify_cmd: &str, sandbox_mode: SandboxMode) -> (bool, String) {
+    let scratch = if sandbox_mode.is_confined() {
+        match crate::sandbox::make_private_scratch_dir("seffle-verify") {
+            Ok(d) => Some(d),
+            Err(e) => return (false, format!("verify sandbox error: {e}")),
+        }
+    } else {
+        None
     };
 
-    match cmd.current_dir(workdir).output().await {
+    #[cfg(windows)]
+    let (prog, args): (&str, Vec<&str>) = ("powershell", vec!["-NoProfile", "-Command", verify_cmd]);
+    #[cfg(not(windows))]
+    let (prog, args): (&str, Vec<&str>) = ("bash", vec!["-lc", verify_cmd]);
+
+    let built = crate::sandbox::confined_command(
+        prog,
+        args,
+        workdir,
+        scratch.as_deref(),
+        &[],
+        sandbox_mode,
+    );
+    let (mut cmd, _sb_guard) = match built {
+        Ok(pair) => pair,
+        Err(e) => {
+            if let Some(d) = scratch {
+                let _ = std::fs::remove_dir_all(d);
+            }
+            return (false, format!("verify sandbox error: {e}"));
+        }
+    };
+    for key in crate::config::SCRUBBED_CHILD_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    let out = cmd.current_dir(workdir).stdin(Stdio::null()).output().await;
+    if let Some(d) = scratch {
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    match out {
         Ok(out) => {
             let combined = format!(
                 "{}{}",
@@ -264,16 +415,23 @@ async fn run_verify(workdir: &Path, verify_cmd: &str) -> (bool, String) {
 fn print_summary_table(suite_name: &str, results: &[BenchRunResult]) {
     eprintln!("\n=== Seffle Benchmark: {suite_name} ===");
     eprintln!(
-        "{:<18} {:<15} {:<6} {:>8} {:>5} {:>10} {:>10} {:>8}",
-        "TASK", "RUNNER", "PASS", "TIME_MS", "STEPS", "IN_TOK", "CACHED", "OUT_TOK"
+        "{:<18} {:<15} {:<7} {:>8} {:>5} {:>10} {:>10} {:>8}",
+        "TASK", "RUNNER", "STATUS", "TIME_MS", "STEPS", "IN_TOK", "CACHED", "OUT_TOK"
     );
-    eprintln!("{}", "-".repeat(88));
+    eprintln!("{}", "-".repeat(89));
     for r in results {
+        let status = if r.error.is_some() {
+            "ERROR"
+        } else if r.passed {
+            "PASS"
+        } else {
+            "FAIL"
+        };
         eprintln!(
-            "{:<18} {:<15} {:<6} {:>8} {:>5} {:>10} {:>10} {:>8}",
+            "{:<18} {:<15} {:<7} {:>8} {:>5} {:>10} {:>10} {:>8}",
             r.task_id,
             r.runner,
-            if r.passed { "PASS" } else { "FAIL" },
+            status,
             r.wall_ms,
             r.steps,
             r.usage.input_tokens,
@@ -283,5 +441,119 @@ fn print_summary_table(suite_name: &str, results: &[BenchRunResult]) {
         if let Some(err) = &r.error {
             eprintln!("  error: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_exec_args_omit_full_auto_and_forward_effort() {
+        let args = build_codex_exec_args("gpt-6.2-sol", Some("high"), "fix bug");
+        assert!(!args.iter().any(|a| a == "--full-auto"));
+        assert!(args.windows(2).any(|w| w == ["--sandbox", "workspace-write"]));
+        assert!(args.iter().any(|a| a == "--skip-git-repo-check"));
+        assert!(args.iter().any(|a| a == "--json"));
+        assert!(args.windows(2).any(|w| w == ["-m", "gpt-6.2-sol"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-c", "model_reasoning_effort=\"high\""])
+        );
+        assert_eq!(args.last().map(String::as_str), Some("fix bug"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_runner_stub_parses_success_and_rejects_nonzero_even_when_verifier_passes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws_ok = dir.path().join("ws_ok");
+        let ws_err = dir.path().join("ws_err");
+        std::fs::create_dir_all(&ws_ok).unwrap();
+        std::fs::create_dir_all(&ws_err).unwrap();
+
+        let stub_ok = dir.path().join("codex-ok.sh");
+        std::fs::write(
+            &stub_ok,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+# Verify CLI 0.179+ flags (no --full-auto, explicit --sandbox workspace-write & effort)
+case " $* " in
+  *" --full-auto "*) echo "unexpected --full-auto" >&2; exit 2 ;;
+esac
+case " $* " in
+  *" --sandbox workspace-write "*) ;;
+  *) echo "missing --sandbox workspace-write" >&2; exit 2 ;;
+esac
+case " $* " in
+  *' model_reasoning_effort="medium" '*) ;;
+  *) echo "missing effort" >&2; exit 2 ;;
+esac
+echo fixed > result.txt
+echo '{"type":"turn.completed","usage":{"input_tokens":120,"cached_input_tokens":80,"output_tokens":30}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stub_fail = dir.path().join("codex-fail.sh");
+        std::fs::write(
+            &stub_fail,
+            "#!/usr/bin/env bash\necho 'error: unexpected argument' >&2\nexit 2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let task_ok = BenchTask {
+            id: "stub_ok".to_string(),
+            prompt: "solve it".to_string(),
+            setup_files: BTreeMap::new(),
+            verify_cmd: "test \"$(cat result.txt)\" = fixed".to_string(),
+        };
+        let res_ok = run_codex_task_with_bin(
+            stub_ok.to_str().unwrap(),
+            &ws_ok,
+            &task_ok,
+            "gpt-6.2-sol",
+            Some("medium"),
+            SandboxMode::DangerFullAccess,
+        )
+        .await;
+        assert!(res_ok.passed, "expected pass: {res_ok:?}");
+        assert_eq!(res_ok.verify_passed, Some(true));
+        assert!(res_ok.error.is_none());
+        assert_eq!(res_ok.steps, 1);
+        assert_eq!(res_ok.usage.input_tokens, 120);
+        assert_eq!(res_ok.usage.cached_input_tokens, 80);
+        assert_eq!(res_ok.usage.output_tokens, 30);
+        assert_eq!(res_ok.reasoning_effort.as_deref(), Some("medium"));
+
+        // Nonzero exit MUST NOT count as PASS even with an always-passing verifier (`true`)!
+        let task_fail = BenchTask {
+            id: "stub_fail".to_string(),
+            prompt: "solve it".to_string(),
+            setup_files: BTreeMap::new(),
+            verify_cmd: "true".to_string(),
+        };
+        let res_fail = run_codex_task_with_bin(
+            stub_fail.to_str().unwrap(),
+            &ws_err,
+            &task_fail,
+            "gpt-6.2-sol",
+            Some("medium"),
+            SandboxMode::DangerFullAccess,
+        )
+        .await;
+        assert!(!res_fail.passed, "startup failure must never pass: {res_fail:?}");
+        assert_eq!(res_fail.verify_passed, None);
+        assert!(
+            res_fail
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("unexpected argument")
+        );
     }
 }

@@ -70,8 +70,15 @@ impl WorkspaceBoundaryPolicy {
 /// sandbox escapes (`link/nonexistent/../pwn`) and Windows/macOS canonicalization mismatches!
 pub(crate) fn resolve_canonical_lexical(p: &Path) -> PathBuf {
     use std::path::Component;
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(p)
+    };
     let mut cur = PathBuf::new();
-    for comp in p.components() {
+    for comp in abs.components() {
         match comp {
             Component::Prefix(pre) => cur.push(pre.as_os_str()),
             Component::RootDir => cur.push(comp.as_os_str()),

@@ -139,6 +139,7 @@ class CmdResult:
         job_id: Optional[str] = None,
         completed: bool = True,
         log_path: Optional[str] = None,
+        running: Optional[bool] = None,
     ):
         self.code = code
         self.stdout = stdout
@@ -147,10 +148,11 @@ class CmdResult:
         self.job_id = job_id
         self.completed = completed
         self.log_path = log_path
+        self._running = (not completed) if running is None else bool(running)
 
     @property
     def running(self) -> bool:
-        return not self.completed
+        return self._running
 
     @property
     def ok(self) -> bool:
@@ -163,8 +165,10 @@ class CmdResult:
         return self.__repr__()
 
     def __repr__(self) -> str:
-        if not self.completed:
+        if self.running:
             header = f"running job_id={self.job_id} ({self.duration_ms}ms; use wait(jobs={self.job_id!r}) or yield_until(jobs={self.job_id!r}))"
+        elif not self.completed:
+            header = f"killed/timed_out ({self.duration_ms}ms)"
         else:
             header = f"exit={self.code} ({self.duration_ms}ms)"
         parts = [header]
@@ -261,6 +265,7 @@ def run(
     if res.get("cancelled"):
         raise InterruptedError("command cancelled")
     completed = bool(res.get("completed"))
+    running = res.get("running")
     code = res.get("exit_code")
     cr = CmdResult(
         code if code is not None else -1,
@@ -270,6 +275,7 @@ def run(
         job_id=res.get("job_id"),
         completed=completed,
         log_path=res.get("log_path"),
+        running=running,
     )
     if check and completed and cr.code != 0:
         raise RuntimeError(f"command failed (code={cr.code}): {cr.stderr or cr.stdout}")

@@ -139,7 +139,11 @@ pub struct AgentSession {
 
 impl AgentSession {
     pub async fn create(config: SeffleConfig, model: Arc<dyn ModelClient>) -> Result<Self> {
-        let mcp = McpManager::register_lazy_in_cwd(&config.mcp_servers, Some(config.cwd.clone()));
+        let mcp = McpManager::register_lazy_in_cwd_with_sandbox(
+            &config.mcp_servers,
+            Some(config.cwd.clone()),
+            config.sandbox_mode,
+        );
         Self::create_with_shared(config, model, mcp, 0).await
     }
 
@@ -176,13 +180,20 @@ impl AgentSession {
 
     async fn build_internal(
         id: String,
-        config: SeffleConfig,
+        mut config: SeffleConfig,
         model: Arc<dyn ModelClient>,
         mcp: McpManager,
         depth: usize,
         snapshot: Option<ContextSnapshot>,
         fork: Option<ForkedPrefix>,
     ) -> Result<Self> {
+        // Normalize `cwd` to a canonical absolute path once so relative `--cwd .` never breaks
+        // WorkspaceBoundaryPolicy, Landlock/Seatbelt, git-root discovery, or journal replay.
+        config.cwd = crate::workspace::resolve_canonical_lexical(&config.cwd);
+        if let Some(root) = &config.instruction_root {
+            let validated = crate::prompt::resolve_instruction_root(&config.cwd, Some(root))?;
+            config.instruction_root = Some(validated);
+        }
         if !config.mcp_servers.is_empty() {
             mcp.register_more(&config.mcp_servers).await;
         }

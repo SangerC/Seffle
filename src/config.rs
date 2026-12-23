@@ -349,6 +349,9 @@ pub struct SeffleConfig {
     pub auth_file: Option<PathBuf>,
     pub base_url: Option<String>,
     pub cwd: PathBuf,
+    /// Optional explicit trusted ancestor root for hierarchical `AGENTS.md` / `SKILL.md` discovery
+    /// across workspaces containing multiple Git repos or worktrees (Issue #2).
+    pub instruction_root: Option<PathBuf>,
     pub context_limit_tokens: usize,
     pub soft_compact_ratio: f32,
     pub hard_compact_ratio: f32,
@@ -409,6 +412,10 @@ impl Default for SeffleConfig {
             auth_file: std::env::var("SEFFLE_AUTH_FILE").ok().map(PathBuf::from),
             base_url: std::env::var("SEFFLE_BASE_URL").ok(),
             cwd,
+            instruction_root: std::env::var("SEFFLE_INSTRUCTION_ROOT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from),
             context_limit_tokens,
             soft_compact_ratio: 0.78,
             hard_compact_ratio: 0.90,

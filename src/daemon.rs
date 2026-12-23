@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc, watch};
@@ -30,6 +30,9 @@ pub struct SessionMeta {
     pub block_count: usize,
     #[serde(default)]
     pub preview: String,
+    /// Byte length of the `.jsonl` file when this sidecar was written (detects stale sidecars).
+    #[serde(default)]
+    pub journal_len: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,9 +51,13 @@ enum JournalRecord {
     /// re-serialization of prior turns and base64 images!).
     BlocksAppended {
         updated_at: DateTime<Utc>,
+        #[serde(default)]
+        cwd: Option<PathBuf>,
         model: String,
         repl_mode: ReplMode,
         preview: String,
+        #[serde(default)]
+        base_block_count: Option<usize>,
         blocks: Vec<ContextBlock>,
         checkpoints: BTreeMap<String, Checkpoint>,
         cumulative_usage: TokenUsage,
@@ -59,6 +66,8 @@ enum JournalRecord {
     /// preserving all prior raw events intact in the append-only `.jsonl` log.
     Compacted {
         updated_at: DateTime<Utc>,
+        #[serde(default)]
+        cwd: Option<PathBuf>,
         model: String,
         repl_mode: ReplMode,
         preview: String,
@@ -78,6 +87,8 @@ enum JournalRecord {
 pub struct LoadedJournal {
     pub meta: SessionMeta,
     pub snapshot: ContextSnapshot,
+    /// Number of blocks actually persisted on disk BEFORE any in-memory repair/restore blocks.
+    pub on_disk_block_count: usize,
     /// True if the journal ended mid-turn (e.g. process crash / SIGKILL) and was repaired on load.
     pub repaired_interrupted_turn: bool,
 }
@@ -138,11 +149,13 @@ impl SessionJournal {
     }
 
     pub fn record_created(&self, meta: &SessionMeta) -> Result<()> {
-        self.append(
+        let journal_len = self.append(
             &meta.session_id,
             &JournalRecord::Created { meta: meta.clone() },
         )?;
-        self.write_meta_sidecar(meta);
+        let mut sidecar = meta.clone();
+        sidecar.journal_len = journal_len;
+        self.write_meta_sidecar(&sidecar);
         Ok(())
     }
 
@@ -153,7 +166,8 @@ impl SessionJournal {
                 started_at: Utc::now(),
                 preview: preview.to_string(),
             },
-        )
+        )?;
+        Ok(())
     }
 
     /// Persist a completed turn using O(1) incremental `BlocksAppended` when no compaction/rewind
@@ -167,38 +181,41 @@ impl SessionJournal {
         model: &str,
         repl_mode: ReplMode,
         preview: &str,
-        prev_block_count: usize,
+        persisted_block_count: usize,
         had_rewind: bool,
         snapshot: &ContextSnapshot,
     ) -> Result<()> {
         let now = Utc::now();
-        let can_delta = !had_rewind && snapshot.blocks.len() >= prev_block_count;
-        if can_delta {
-            let delta_blocks = snapshot.blocks[prev_block_count..].to_vec();
+        let can_delta = !had_rewind && snapshot.blocks.len() >= persisted_block_count;
+        let journal_len = if can_delta {
+            let delta_blocks = snapshot.blocks[persisted_block_count..].to_vec();
             self.append(
                 session_id,
                 &JournalRecord::BlocksAppended {
                     updated_at: now,
+                    cwd: Some(cwd.to_path_buf()),
                     model: model.to_string(),
                     repl_mode,
                     preview: preview.to_string(),
+                    base_block_count: Some(persisted_block_count),
                     blocks: delta_blocks,
                     checkpoints: snapshot.checkpoints.clone(),
                     cumulative_usage: snapshot.cumulative_usage.clone(),
                 },
-            )?;
+            )?
         } else {
             self.append(
                 session_id,
                 &JournalRecord::Compacted {
                     updated_at: now,
+                    cwd: Some(cwd.to_path_buf()),
                     model: model.to_string(),
                     repl_mode,
                     preview: preview.to_string(),
                     snapshot: snapshot.clone(),
                 },
-            )?;
-        }
+            )?
+        };
         self.write_meta_sidecar(&SessionMeta {
             session_id: session_id.to_string(),
             cwd: cwd.to_path_buf(),
@@ -208,6 +225,7 @@ impl SessionJournal {
             updated_at: now,
             block_count: snapshot.blocks.len(),
             preview: preview.to_string(),
+            journal_len,
         });
         Ok(())
     }
@@ -229,18 +247,22 @@ impl SessionJournal {
                 preview: preview.to_string(),
                 snapshot: snapshot.clone(),
             },
-        )
+        )?;
+        Ok(())
     }
 
-    fn append(&self, session_id: &str, rec: &JournalRecord) -> Result<()> {
+    /// Append one JSONL record in a single `write_all` call. If an earlier crash left a torn
+    /// trailing line without `\n`, writes a separating `\n` first so the new record is never
+    /// corrupted by joining onto invalid JSON. Returns the new file byte length.
+    fn append(&self, session_id: &str, rec: &JournalRecord) -> Result<u64> {
         let Some(path) = self.path_for(session_id) else {
-            return Ok(());
+            return Ok(0);
         };
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).append(true);
+        opts.create(true).read(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -249,17 +271,34 @@ impl SessionJournal {
         let mut f = opts
             .open(&path)
             .with_context(|| format!("failed opening session journal {}", path.display()))?;
-        let line = serde_json::to_string(rec)?;
-        writeln!(f, "{line}")?;
-        Ok(())
+        let mut prefix_nl = false;
+        let len = f.seek(SeekFrom::End(0))?;
+        if len > 0 {
+            f.seek(SeekFrom::End(-1))?;
+            let mut last = [0u8; 1];
+            if f.read_exact(&mut last).is_ok() && last[0] != b'\n' {
+                prefix_nl = true;
+            }
+            f.seek(SeekFrom::End(0))?;
+        }
+        let mut buf = Vec::with_capacity(256);
+        if prefix_nl {
+            buf.push(b'\n');
+        }
+        serde_json::to_writer(&mut buf, rec)?;
+        buf.push(b'\n');
+        f.write_all(&buf)?;
+        Ok(len + buf.len() as u64)
     }
 
     pub fn load(&self, session_id: &str) -> Result<LoadedJournal> {
         let path = self
             .path_for(session_id)
             .ok_or_else(|| anyhow::anyhow!("session journaling is disabled"))?;
-        let raw = std::fs::read_to_string(&path)
+        // Read raw bytes so a torn trailing UTF-8 sequence from a mid-write crash never bricks load!
+        let raw_bytes = std::fs::read(&path)
             .with_context(|| format!("session journal not found for '{session_id}'"))?;
+        let journal_len = raw_bytes.len() as u64;
         let mut meta: Option<SessionMeta> = None;
         let mut snapshot = ContextSnapshot {
             blocks: Vec::new(),
@@ -268,12 +307,12 @@ impl SessionJournal {
         };
         let mut open_turn_preview: Option<String> = None;
 
-        for line in raw.lines() {
-            let trimmed = line.trim();
+        for line_bytes in raw_bytes.split(|&b| b == b'\n') {
+            let trimmed = trim_ascii_bytes(line_bytes);
             if trimmed.is_empty() {
                 continue;
             }
-            let Ok(rec) = serde_json::from_str::<JournalRecord>(trimmed) else {
+            let Ok(rec) = serde_json::from_slice::<JournalRecord>(trimmed) else {
                 continue;
             };
             match rec {
@@ -285,14 +324,21 @@ impl SessionJournal {
                 }
                 JournalRecord::BlocksAppended {
                     updated_at,
+                    cwd,
                     model,
                     repl_mode,
                     preview,
+                    base_block_count,
                     blocks,
                     checkpoints,
                     cumulative_usage,
                 } => {
                     open_turn_preview = None;
+                    if let Some(base) = base_block_count {
+                        if base < snapshot.blocks.len() {
+                            snapshot.blocks.truncate(base);
+                        }
+                    }
                     for mut blk in blocks {
                         blk.index = snapshot.blocks.len();
                         snapshot.blocks.push(blk);
@@ -301,6 +347,9 @@ impl SessionJournal {
                     snapshot.cumulative_usage = cumulative_usage;
                     if let Some(m) = meta.as_mut() {
                         m.updated_at = updated_at;
+                        if let Some(c) = cwd {
+                            m.cwd = c;
+                        }
                         m.model = model;
                         m.repl_mode = repl_mode;
                         m.block_count = snapshot.blocks.len();
@@ -311,12 +360,28 @@ impl SessionJournal {
                 }
                 JournalRecord::Compacted {
                     updated_at,
+                    cwd,
                     model,
                     repl_mode,
                     preview,
                     snapshot: snap,
+                } => {
+                    open_turn_preview = None;
+                    if let Some(m) = meta.as_mut() {
+                        m.updated_at = updated_at;
+                        if let Some(c) = cwd {
+                            m.cwd = c;
+                        }
+                        m.model = model;
+                        m.repl_mode = repl_mode;
+                        m.block_count = snap.blocks.len();
+                        if !preview.is_empty() {
+                            m.preview = preview;
+                        }
+                    }
+                    snapshot = snap;
                 }
-                | JournalRecord::Snapshot {
+                JournalRecord::Snapshot {
                     updated_at,
                     model,
                     repl_mode,
@@ -340,6 +405,8 @@ impl SessionJournal {
 
         let mut meta = meta
             .ok_or_else(|| anyhow::anyhow!("corrupt session journal for '{session_id}'"))?;
+        meta.journal_len = journal_len;
+        let on_disk_block_count = snapshot.blocks.len();
         let repaired_interrupted_turn = if let Some(prev) = open_turn_preview {
             let note = format!(
                 "[seffle:interrupted_turn] Previous turn ({prev:?}) terminated unexpectedly before completing; inspect workspace state before continuing."
@@ -361,6 +428,7 @@ impl SessionJournal {
         Ok(LoadedJournal {
             meta,
             snapshot,
+            on_disk_block_count,
             repaired_interrupted_turn,
         })
     }
@@ -378,17 +446,22 @@ impl SessionJournal {
             if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                 continue;
             }
+            let disk_len = p.metadata().map(|m| m.len()).unwrap_or(0);
             if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                // Fast O(1) path: read tiny `.meta.json` sidecar instead of parsing the full `.jsonl`!
+                // Fast O(1) path: trust `.meta.json` sidecar ONLY when its recorded `journal_len`
+                // matches the `.jsonl` file on disk (prevents stale sidecar drift).
                 if let Some(mp) = self.meta_path_for(stem) {
                     if let Ok(raw) = std::fs::read_to_string(&mp) {
                         if let Ok(meta) = serde_json::from_str::<SessionMeta>(&raw) {
-                            out.push(meta);
-                            continue;
+                            if meta.journal_len == disk_len && disk_len > 0 {
+                                out.push(meta);
+                                continue;
+                            }
                         }
                     }
                 }
                 if let Ok(loaded) = self.load(stem) {
+                    self.write_meta_sidecar(&loaded.meta);
                     out.push(loaded.meta);
                 }
             }
@@ -398,6 +471,24 @@ impl SessionJournal {
     }
 }
 
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if b.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 // ============================================================================
 // Unified Daemon Core (`SessionManager`) — Shared by CLI, JSON-RPC, and ACP
 // ============================================================================
@@ -405,6 +496,9 @@ impl SessionJournal {
 struct ManagedSession {
     session: Arc<Mutex<AgentSession>>,
     created_at: DateTime<Utc>,
+    /// Number of context blocks confirmed persisted on disk in `.jsonl`. Advanced ONLY after a
+    /// successful journal write so restored/repaired synthetic blocks and failed writes never drift!
+    persisted_block_count: Arc<std::sync::atomic::AtomicUsize>,
     /// Kept outside `session` mutex so `cancel` fires immediately during active LLM/REPL steps.
     cancel_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
     /// Number of prompts currently queued/waiting to acquire `session` mutex (prevents an idle
@@ -430,6 +524,7 @@ pub struct SessionManager {
     model: Arc<dyn ModelClient>,
     journal: SessionJournal,
     sessions: Arc<Mutex<HashMap<String, Arc<ManagedSession>>>>,
+    load_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl SessionManager {
@@ -440,6 +535,7 @@ impl SessionManager {
             model,
             journal,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            load_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -447,10 +543,15 @@ impl SessionManager {
         &self.base_config
     }
 
-    pub async fn create_session(&self, cfg: SeffleConfig) -> Result<SessionInfo> {
+    pub async fn create_session(&self, mut cfg: SeffleConfig) -> Result<SessionInfo> {
+        cfg.cwd = crate::workspace::resolve_canonical_lexical(&cfg.cwd);
         // Each session owns its own lazy McpManager launched in `cfg.cwd` (zero startup cost + strict
-        // workspace isolation; child subagents inherit and share their parent session's McpManager).
-        let mcp = McpManager::register_lazy_in_cwd(&cfg.mcp_servers, Some(cfg.cwd.clone()));
+        // workspace & sandbox isolation; child subagents share their parent session's McpManager).
+        let mcp = McpManager::register_lazy_in_cwd_with_sandbox(
+            &cfg.mcp_servers,
+            Some(cfg.cwd.clone()),
+            cfg.sandbox_mode,
+        );
         let session = AgentSession::create_with_shared(cfg, self.model.clone(), mcp, 0).await?;
         let now = Utc::now();
         let info = SessionInfo {
@@ -468,6 +569,7 @@ impl SessionManager {
             updated_at: now,
             block_count: 0,
             preview: String::new(),
+            journal_len: 0,
         };
         let _ = self.journal.record_created(&meta);
 
@@ -477,6 +579,7 @@ impl SessionManager {
             Arc::new(ManagedSession {
                 session: Arc::new(Mutex::new(session)),
                 created_at: now,
+                persisted_block_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 cancel_tx: Arc::new(Mutex::new(None)),
                 queued_prompts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 pending_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -494,6 +597,17 @@ impl SessionManager {
         cwd_override: Option<PathBuf>,
         extra_mcp_servers: &[McpServerConfig],
     ) -> Result<SessionInfo> {
+        // Per-session load lock prevents concurrent `session/load` calls from racing REPL startup
+        // and spawning competing journal writers for the same session ID!
+        let load_lock = {
+            let mut locks = self.load_locks.lock().await;
+            locks
+                .entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _load_guard = load_lock.lock().await;
+
         if let Some(existing) = self.sessions.lock().await.get(session_id).cloned() {
             let guard = existing.session.lock().await;
             return Ok(SessionInfo {
@@ -504,9 +618,17 @@ impl SessionManager {
             });
         }
 
-        let loaded = self.journal.load(session_id)?;
+        let journal_for_load = self.journal.clone();
+        let sid_for_load = session_id.to_string();
+        let loaded = tokio::task::spawn_blocking(move || journal_for_load.load(&sid_for_load))
+            .await
+            .context("session journal load task panicked")??;
+        let on_disk_block_count = loaded.on_disk_block_count;
+
         let mut cfg = self.base_config.clone();
-        cfg.cwd = cwd_override.unwrap_or_else(|| loaded.meta.cwd.clone());
+        cfg.cwd = crate::workspace::resolve_canonical_lexical(
+            &cwd_override.unwrap_or_else(|| loaded.meta.cwd.clone()),
+        );
         cfg.model = loaded.meta.model.clone();
         cfg.context_limit_tokens = crate::config::model_context_limit(&cfg.model);
         cfg.repl_mode = loaded.meta.repl_mode;
@@ -521,7 +643,11 @@ impl SessionManager {
             cfg.mcp_servers.push(s.clone());
         }
 
-        let mcp = McpManager::register_lazy_in_cwd(&cfg.mcp_servers, Some(cfg.cwd.clone()));
+        let mcp = McpManager::register_lazy_in_cwd_with_sandbox(
+            &cfg.mcp_servers,
+            Some(cfg.cwd.clone()),
+            cfg.sandbox_mode,
+        );
         let session = AgentSession::restore_from_snapshot(
             loaded.meta.session_id.clone(),
             cfg,
@@ -544,6 +670,11 @@ impl SessionManager {
             Arc::new(ManagedSession {
                 session: Arc::new(Mutex::new(session)),
                 created_at,
+                // Track the ON-DISK count (before synthetic repair/restore blocks) so the next
+                // turn persists those synthetic blocks too and never shifts Checkpoint indices!
+                persisted_block_count: Arc::new(std::sync::atomic::AtomicUsize::new(
+                    on_disk_block_count,
+                )),
                 cancel_tx: Arc::new(Mutex::new(None)),
                 queued_prompts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 pending_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -587,7 +718,9 @@ impl SessionManager {
         *entry.cancel_tx.lock().await = Some(cancel_tx);
 
         // Record `TurnStarted` BEFORE execution so a crash/SIGKILL mid-turn is detected & repaired!
-        let prev_block_count = guard.context_stats().await.block_count;
+        let persisted_before = entry
+            .persisted_block_count
+            .load(std::sync::atomic::Ordering::SeqCst);
         let preview = prompt
             .lines()
             .next()
@@ -617,26 +750,34 @@ impl SessionManager {
         // Persist O(1) delta blocks (or `Compacted` marker if a rewind occurred) off Tokio workers!
         let had_rewind = res.as_ref().map(|s| s.rewinds > 0).unwrap_or(true);
         let snap = guard.context_snapshot().await;
+        let new_block_count = snap.blocks.len();
         let sid_j = guard.id.clone();
         let cwd_j = guard.config.cwd.clone();
         let created_j = entry.created_at;
         let model_j = guard.config.model.clone();
         let mode_j = guard.config.repl_mode;
         let journal = self.journal.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = journal.record_turn_delta(
+        let write_ok = tokio::task::spawn_blocking(move || {
+            journal.record_turn_delta(
                 &sid_j,
                 &cwd_j,
                 created_j,
                 &model_j,
                 mode_j,
                 &preview,
-                prev_block_count,
+                persisted_before,
                 had_rewind,
                 &snap,
-            );
+            )
         })
-        .await;
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false);
+        if write_ok {
+            entry
+                .persisted_block_count
+                .store(new_block_count, std::sync::atomic::Ordering::SeqCst);
+        }
         res
     }
 
@@ -793,6 +934,7 @@ mod tests {
                 updated_at: created_at,
                 block_count: 0,
                 preview: String::new(),
+                journal_len: 0,
             })
             .unwrap();
 
@@ -871,5 +1013,70 @@ mod tests {
             repaired.snapshot.blocks.last().unwrap().label,
             "interrupted_turn_repair"
         );
+        assert_eq!(repaired.on_disk_block_count, 3);
+
+        // Simulate a torn trailing UTF-8 write without `\n` and verify both `load()` and a
+        // subsequent `record_turn_delta()` recover cleanly AND persist the repair block!
+        let jpath = dir.path().join(format!("{sid}.jsonl"));
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&jpath).unwrap();
+            f.write_all(&[b'{', b'"', 0xE2, 0x82]).unwrap(); // incomplete UTF-8 + no newline
+        }
+        let after_torn = journal.load(sid).unwrap();
+        assert!(after_torn.repaired_interrupted_turn);
+        assert_eq!(after_torn.on_disk_block_count, 3);
+
+        // Next turn persists from `on_disk_block_count` (3), saving the repair block + new turn!
+        let mut snap3 = after_torn.snapshot.clone();
+        snap3.checkpoints.insert(
+            "after_repair".to_string(),
+            Checkpoint {
+                name: "after_repair".to_string(),
+                block_boundary: snap3.blocks.len(),
+                created_at: Utc::now(),
+            },
+        );
+        snap3.blocks.push(ContextBlock {
+            index: snap3.blocks.len(),
+            kind: BlockKind::UserPrompt,
+            label: "u4".to_string(),
+            items: vec![ContextItem::user_text("fourth")],
+            approx_tokens: 8,
+            created_at: Utc::now(),
+        });
+        let new_cwd = dir.path().join("moved_ws");
+        journal
+            .record_turn_delta(
+                sid,
+                &new_cwd,
+                created_at,
+                "gpt-6.2-sol",
+                ReplMode::Python,
+                "turn four",
+                after_torn.on_disk_block_count,
+                false,
+                &snap3,
+            )
+            .unwrap();
+
+        // Second reload MUST preserve the repair block, exact checkpoint boundary, and updated cwd!
+        let reloaded2 = journal.load(sid).unwrap();
+        assert!(!reloaded2.repaired_interrupted_turn);
+        assert_eq!(reloaded2.on_disk_block_count, 5);
+        assert_eq!(reloaded2.snapshot.blocks.len(), 5);
+        assert_eq!(reloaded2.snapshot.blocks[3].label, "interrupted_turn_repair");
+        assert_eq!(reloaded2.snapshot.checkpoints["after_repair"].block_boundary, 4);
+        assert_eq!(reloaded2.meta.cwd, new_cwd);
+
+        // Stale sidecar with mismatched `journal_len` must auto-rebuild in `list()`.
+        std::fs::write(
+            dir.path().join(format!("{sid}.meta.json")),
+            r#"{"session_id":"sess_delta_test","cwd":"/stale","model":"old","repl_mode":"python","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","block_count":1,"preview":"stale","journal_len":1}"#,
+        )
+        .unwrap();
+        let listed2 = journal.list();
+        assert_eq!(listed2[0].block_count, 5);
+        assert_eq!(listed2[0].cwd, new_cwd);
     }
 }

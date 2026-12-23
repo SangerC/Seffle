@@ -23,7 +23,11 @@ pub struct BashRepl {
     cwd: PathBuf,
     trust_repo_env: bool,
     sandbox_mode: crate::sandbox::SandboxMode,
+    /// Host-owned read-only output/script directory (`$SEFFLE_OUT`). NEVER writable by the confined
+    /// shell so the worker cannot plant symlinks that the unconfined host follows!
     out_dir: PathBuf,
+    /// Worker-writable private scratch directory (`$TMPDIR`), strictly separate from `out_dir`.
+    scratch_dir: PathBuf,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -49,14 +53,16 @@ impl BashRepl {
         trust_repo_env: bool,
         sandbox_mode: crate::sandbox::SandboxMode,
     ) -> Result<Self> {
-        let out_dir = crate::sandbox::make_private_scratch_dir("seffle-bash")?;
+        let out_dir = crate::sandbox::make_private_scratch_dir("seffle-bash-out")?;
+        let scratch_dir = crate::sandbox::make_private_scratch_dir("seffle-bash-tmp")?;
         let (child, stdin, stdout) =
-            spawn_bash(cwd, &out_dir, trust_repo_env, sandbox_mode).await?;
+            spawn_bash(cwd, &out_dir, &scratch_dir, trust_repo_env, sandbox_mode).await?;
         Ok(Self {
             cwd: cwd.to_path_buf(),
             trust_repo_env,
             sandbox_mode,
             out_dir,
+            scratch_dir,
             child,
             stdin,
             stdout,
@@ -67,9 +73,12 @@ impl BashRepl {
     async fn respawn(&mut self) -> Result<()> {
         let pid = self.child.id();
         crate::jobs::terminate_process_tree(pid, &mut self.child).await;
+        let _ = crate::sandbox::ensure_private_dir(&self.out_dir);
+        let _ = crate::sandbox::ensure_private_dir(&self.scratch_dir);
         let (child, stdin, stdout) = spawn_bash(
             &self.cwd,
             &self.out_dir,
+            &self.scratch_dir,
             self.trust_repo_env,
             self.sandbox_mode,
         )
@@ -84,6 +93,7 @@ impl BashRepl {
 async fn spawn_bash(
     cwd: &Path,
     out_dir: &Path,
+    scratch_dir: &Path,
     trust_repo_env: bool,
     sandbox_mode: crate::sandbox::SandboxMode,
 ) -> Result<(Child, ChildStdin, BufReader<ChildStdout>)> {
@@ -92,11 +102,13 @@ async fn spawn_bash(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "seffle".to_string());
 
+    // Only `scratch_dir` (`$TMPDIR`) is writable by the worker; `out_dir` (`$SEFFLE_OUT`) stays
+    // host-owned and read-only under `--sandbox` so symlink escapes are impossible!
     let (mut cmd, _sb_guard) = crate::sandbox::confined_command(
         "bash",
         ["--norc", "--noprofile"],
         cwd,
-        Some(out_dir),
+        Some(scratch_dir),
         &[],
         sandbox_mode,
     )?;
@@ -273,11 +285,11 @@ impl ReplBackend for BashRepl {
             cell_index,
             uuid::Uuid::new_v4().simple()
         ));
-        std::fs::write(&cell_script, code)
+        crate::sandbox::write_file_nofollow(&cell_script, code.as_bytes())
             .with_context(|| format!("failed to write bash cell script {}", cell_script.display()))?;
         let script_q = cell_script.display().to_string().replace('\'', "'\\''");
         let persistent_payload = format!(
-            "export SEFFLE_BRIDGE_ADDR='{bridge_addr}' SEFFLE_BRIDGE_TOKEN='{bridge_token}'\nsource '{script_q}' </dev/null 2>&1\n__seffle_rc=$?\nrm -f '{script_q}' 2>/dev/null\nprintf '\\n{marker}:%d\\n' \"$__seffle_rc\"\n"
+            "export SEFFLE_BRIDGE_ADDR='{bridge_addr}' SEFFLE_BRIDGE_TOKEN='{bridge_token}'\nsource '{script_q}' </dev/null 2>&1\n__seffle_rc=$?\nprintf '\\n{marker}:%d\\n' \"$__seffle_rc\"\n"
         );
 
         if let Err(e) = self.stdin.write_all(persistent_payload.as_bytes()).await {
@@ -411,7 +423,11 @@ impl ReplBackend for BashRepl {
         }
 
         let _ = stop_bridge.send(());
-        let _ = std::fs::write(self.out_dir.join(format!("{cell_index}.txt")), &collected);
+        let _ = std::fs::remove_file(&cell_script);
+        let _ = crate::sandbox::write_file_nofollow(
+            &self.out_dir.join(format!("{cell_index}.txt")),
+            collected.as_bytes(),
+        );
         let error = if exit_code != 0 {
             Some(format!("exit code {exit_code}"))
         } else {
@@ -452,5 +468,6 @@ impl Drop for BashRepl {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
         let _ = std::fs::remove_dir_all(&self.out_dir);
+        let _ = std::fs::remove_dir_all(&self.scratch_dir);
     }
 }

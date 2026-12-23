@@ -64,6 +64,9 @@ impl JsRepl {
     async fn respawn(&mut self) -> Result<()> {
         let pid = self.child.id();
         crate::jobs::terminate_process_tree(pid, &mut self.child).await;
+        if let Some(dir) = &self.scratch_dir {
+            let _ = crate::sandbox::ensure_private_dir(dir);
+        }
         let (child, stdin, stdout) = spawn_js_worker(
             &self.cwd,
             self.trust_repo_env,
