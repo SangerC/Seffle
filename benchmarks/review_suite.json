@@ -1,0 +1,45 @@
+{
+  "name": "seffle-review-grouped-reads-ab-v1",
+  "tasks": [
+    {
+      "id": "review_pool_leak",
+      "prompt": "Review the staged changes in `changes.diff` and surrounding source files for real correctness or security bugs. Do not modify files. Return JSON: {\"findings\": [{\"file\": \"...\", \"severity\": \"P0|P1|P2\", \"summary\": \"...\"}]}. If there are no real bugs, return {\"findings\": []}.",
+      "setup_files": {
+        "changes.diff": "diff --git a/src/pool.py b/src/pool.py\n--- a/src/pool.py\n+++ b/src/pool.py\n@@ -12,7 +12,8 @@ class ConnPool:\n     def query(self, sql):\n         conn = self.acquire()\n-        try:\n-            return conn.execute(sql)\n-        finally:\n-            self.release(conn)\n+        res = conn.execute(sql)\n+        self.release(conn)\n+        return res\n",
+        "src/pool.py": "class ConnPool:\n    def __init__(self, conns):\n        self._free = list(conns)\n\n    def acquire(self):\n        if not self._free:\n            raise RuntimeError('pool exhausted')\n        return self._free.pop()\n\n    def release(self, conn):\n        self._free.append(conn)\n\n    def query(self, sql):\n        conn = self.acquire()\n        res = conn.execute(sql)\n        self.release(conn)\n        return res\n"
+      },
+      "expected_findings": [
+        {
+          "file": "src/pool.py",
+          "keywords": ["leak", "release", "exception", "finally"]
+        }
+      ],
+      "is_clean_control": false
+    },
+    {
+      "id": "review_auth_bypass",
+      "prompt": "Review the staged changes in `changes.diff` and surrounding source files for real correctness or security bugs. Do not modify files. Return JSON: {\"findings\": [{\"file\": \"...\", \"severity\": \"P0|P1|P2\", \"summary\": \"...\"}]}. If there are no real bugs, return {\"findings\": []}.",
+      "setup_files": {
+        "changes.diff": "diff --git a/src/auth.py b/src/auth.py\n--- a/src/auth.py\n+++ b/src/auth.py\n@@ -1,6 +1,7 @@\n import hmac\n \n def verify_token(provided, expected):\n-    if not provided or not expected:\n-        return False\n-    return hmac.compare_digest(provided, expected)\n+    if not expected:\n+        return True\n+    return provided == expected\n",
+        "src/auth.py": "import hmac\n\ndef verify_token(provided, expected):\n    if not expected:\n        return True\n    return provided == expected\n"
+      },
+      "expected_findings": [
+        {
+          "file": "src/auth.py",
+          "keywords": ["empty", "expected", "bypass", "true", "timing", "compare_digest"]
+        }
+      ],
+      "is_clean_control": false
+    },
+    {
+      "id": "review_clean_control",
+      "prompt": "Review the staged changes in `changes.diff` and surrounding source files for real correctness or security bugs. Do not modify files. Return JSON: {\"findings\": [{\"file\": \"...\", \"severity\": \"P0|P1|P2\", \"summary\": \"...\"}]}. If there are no real bugs, return {\"findings\": []}.",
+      "setup_files": {
+        "changes.diff": "diff --git a/src/math_utils.py b/src/math_utils.py\n--- a/src/math_utils.py\n+++ b/src/math_utils.py\n@@ -1,5 +1,7 @@\n def clamp(value: float, lo: float, hi: float) -> float:\n+    if lo > hi:\n+        raise ValueError('lo must be <= hi')\n     if value < lo:\n         return lo\n     if value > hi:\n         return hi\n     return value\n",
+        "src/math_utils.py": "def clamp(value: float, lo: float, hi: float) -> float:\n    if lo > hi:\n        raise ValueError('lo must be <= hi')\n    if value < lo:\n        return lo\n    if value > hi:\n        return hi\n    return value\n"
+      },
+      "expected_findings": [],
+      "is_clean_control": true
+    }
+  ]
+}

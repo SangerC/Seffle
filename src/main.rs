@@ -4,7 +4,7 @@ use seffle::agent::{AgentEvent, AgentSession};
 use seffle::auth::resolve_auth;
 use seffle::bench::run_suite;
 use seffle::config::{
-    AuthPreference, ProviderPreference, ReplMode, SeffleConfig, ToolFormat,
+    AuthPreference, PromptProfile, ProviderPreference, ReplMode, SeffleConfig, ToolFormat,
     discover_mcp_servers_opts, model_context_limit,
 };
 use seffle::daemon::SessionManager;
@@ -49,6 +49,10 @@ struct Cli {
     /// REPL language mode: python | bash | js
     #[arg(long, env = "SEFFLE_REPL_MODE", default_value = "python")]
     mode: ReplMode,
+
+    /// Opt-in prompt profile: default | grouped-reads
+    #[arg(long, env = "SEFFLE_PROMPT_PROFILE", default_value = "default")]
+    prompt_profile: PromptProfile,
 
     /// Tool format: auto (custom on GPT-5/GPT-6/Codex, function elsewhere) | function | custom
     #[arg(long, env = "SEFFLE_TOOL_FORMAT", default_value = "auto")]
@@ -148,7 +152,7 @@ enum Commands {
     Bench {
         #[arg(long, default_value = "benchmarks/sample_suite.json")]
         suite: PathBuf,
-        /// Comma-separated runners: seffle:python,seffle:bash,seffle:js,codex
+        /// Comma-separated runners: seffle:python,seffle:python+grouped,seffle:bash,seffle:js,codex
         #[arg(long, value_delimiter = ',', default_values_t = vec!["seffle:python".to_string(), "codex".to_string()])]
         runners: Vec<String>,
         /// Optional path to save JSON benchmark report
@@ -222,6 +226,7 @@ fn build_config(cli: &Cli) -> Result<SeffleConfig> {
     cfg.reasoning_effort = cli.reasoning_effort.clone();
     cfg.verbosity = cli.verbosity.clone();
     cfg.repl_mode = cli.mode;
+    cfg.prompt_profile = cli.prompt_profile;
     cfg.tool_format = cli.tool_format;
     cfg.auth = cli.auth;
     cfg.auth_file = cli.auth_file.clone();

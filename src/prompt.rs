@@ -1,4 +1,4 @@
-use crate::config::{ReplMode, SeffleConfig, home_dir};
+use crate::config::{PromptProfile, ReplMode, SeffleConfig, home_dir};
 use crate::wait::WakeResult;
 use crate::workspace::WorkspaceFs;
 use anyhow::{Result, bail};
@@ -106,12 +106,28 @@ Built-in bridged helpers: `apply_patch <<'EOF' ... EOF`, `ctx_stats`, `ctx_check
 4. Only verify what you actually changed and answer concisely once done.",
     };
 
+    let grouped_reads_doc = match (config.prompt_profile, config.repl_mode) {
+        (PromptProfile::GroupedReads, ReplMode::Python) => {
+            "\n\nGrouped-reads guidance (advisory):\n\
+             Use your stateful Python REPL to group independent reads into a single cell. Keep raw diff and source in Python variables, then print only the relevant ranges with line numbers. Reuse those variables instead of reprinting files. Aim for 5–7 inspection rounds. Take more if needed to verify an issue. Preserve the same review coverage and output format."
+        }
+        (PromptProfile::GroupedReads, ReplMode::Js) => {
+            "\n\nGrouped-reads guidance (advisory):\n\
+             Use your stateful Node.js REPL to group independent reads into a single cell (e.g. `Promise.all`). Keep raw diff and source in variables, then print only the relevant ranges with line numbers. Reuse those variables instead of reprinting files. Aim for 5–7 inspection rounds. Take more if needed to verify an issue. Preserve the same review coverage and output format."
+        }
+        (PromptProfile::GroupedReads, ReplMode::Bash) => {
+            "\n\nGrouped-reads guidance (advisory):\n\
+             Group independent reads into a single shell cell and slice only the relevant ranges with line numbers instead of reprinting whole files. Aim for 5–7 inspection rounds, taking more if needed to verify an issue."
+        }
+        (PromptProfile::Default, _) => "",
+    };
+
     format!(
         "You are operating inside Seffle, a minimal stateful-REPL agent harness.\n\
          Workspace: {}{env_line}{sandbox_line}\n\
          {mode_doc}{mcp_doc}\n\n\
          Work efficiently:\n\
-         {workflow_tips}{skills_doc}{project_doc}",
+         {workflow_tips}{grouped_reads_doc}{skills_doc}{project_doc}",
         config.cwd.display()
     )
 }

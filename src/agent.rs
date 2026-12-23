@@ -90,6 +90,34 @@ pub struct OutputTruncationStats {
     pub truncated_bytes: usize,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TimingBreakdown {
+    pub llm_requests: usize,
+    pub llm_total_ms: u64,
+    /// Sum of time-to-first-streamed-content (ms) across requests that emitted stream deltas.
+    pub llm_ttft_total_ms: u64,
+    pub llm_ttft_samples: usize,
+    /// Sum of `(request_ms - ttft_ms)` across requests with TTFT.
+    pub llm_stream_body_ms: u64,
+    /// Total time spent executing REPL cells (kept separate from model request time).
+    pub repl_exec_total_ms: u64,
+    /// Number of tool-calling inspection/execution rounds in the turn.
+    pub inspection_rounds: usize,
+}
+
+impl TimingBreakdown {
+    pub fn record_llm_request(&mut self, request_ms: u64, ttft_ms: Option<u64>) {
+        self.llm_requests += 1;
+        self.llm_total_ms += request_ms;
+        if let Some(t) = ttft_ms {
+            let clamped = t.min(request_ms);
+            self.llm_ttft_total_ms += clamped;
+            self.llm_ttft_samples += 1;
+            self.llm_stream_body_ms += request_ms.saturating_sub(clamped);
+        }
+    }
+}
+
 impl OutputTruncationStats {
     pub fn record(&mut self, m: &OutputFormatMetrics) {
         self.repl_cells_total += 1;
@@ -197,6 +225,8 @@ pub struct TurnSummary {
     pub compaction_events: Vec<CompactionEvent>,
     #[serde(default)]
     pub truncation_stats: OutputTruncationStats,
+    #[serde(default)]
+    pub timing: TimingBreakdown,
 }
 
 /// Thin prefix router delegating each capability family to its owning module.
@@ -938,6 +968,7 @@ impl AgentSession {
         let mut compaction_events: Vec<CompactionEvent> = Vec::new();
         let mut pending_next_req_compactions: Vec<usize> = Vec::new();
         let mut truncation_stats = OutputTruncationStats::default();
+        let mut timing = TimingBreakdown::default();
         let mut final_text = String::new();
         let mut stop_reason = StopReason::MaxSteps;
         let mut turn_state: Option<String> = None;
@@ -964,12 +995,12 @@ impl AgentSession {
                 }
 
                 steps += 1;
-                let step_started = Instant::now();
+                let mut step_started = Instant::now();
                 let model_res = self
                     .request_model_step(&turn_state, &event_tx, &mut cancel_rx, true)
                     .await;
-                let Some(model_out) = (match model_res {
-                    Ok(opt) => opt,
+                let (opt_out, ttft_ms) = match model_res {
+                    Ok(pair) => pair,
                     Err(e) if is_context_overflow_error(&e) => {
                         let ov_start = Instant::now();
                         let manifest = self.repl.memory_manifest(&[]).await.unwrap_or_default();
@@ -993,6 +1024,7 @@ impl AgentSession {
                             if let Some(tx) = &event_tx {
                                 let _ = tx.send(AgentEvent::ContextRewound { report });
                             }
+                            step_started = Instant::now();
                             self.request_model_step(&turn_state, &event_tx, &mut cancel_rx, true)
                                 .await?
                         } else {
@@ -1000,11 +1032,14 @@ impl AgentSession {
                         }
                     }
                     Err(e) => return Err(e),
-                }) else {
+                };
+                let Some(model_out) = opt_out else {
                     stop_reason = StopReason::Cancelled;
                     break;
                 };
                 let llm_ms = step_started.elapsed().as_millis() as u64;
+                timing.record_llm_request(llm_ms, ttft_ms);
+                let stream_body_ms = ttft_ms.map(|t| llm_ms.saturating_sub(t.min(llm_ms)));
                 turn_state = model_out.turn_state.clone();
                 turn_usage.add_assign(&model_out.usage);
                 self.context.lock().await.record_usage(&model_out.usage);
@@ -1031,11 +1066,13 @@ impl AgentSession {
                     }
                     self.log_trajectory(json!({
                         "ts": Utc::now().to_rfc3339(), "session_id": self.id, "step": step,
-                        "kind": "final", "llm_ms": llm_ms, "usage": model_out.usage,
+                        "kind": "final", "llm_ms": llm_ms, "ttft_ms": ttft_ms,
+                        "stream_body_ms": stream_body_ms, "usage": model_out.usage,
                         "uncached_input": model_out.usage.uncached_input_tokens(),
                         "assistant_chars": final_text.len(),
                         "compaction_events": &compaction_events,
                         "truncation_stats": &truncation_stats,
+                        "timing": &timing,
                     }))
                     .await;
                     if self.drain_steering(&event_tx).await > 0 {
@@ -1046,6 +1083,8 @@ impl AgentSession {
                     break;
                 }
 
+                timing.inspection_rounds += 1;
+                let repl_round_started = Instant::now();
                 let Some((tool_outputs, step_logs, any_failed)) = self
                     .execute_tool_calls(
                         step,
@@ -1057,6 +1096,7 @@ impl AgentSession {
                     )
                     .await
                 else {
+                    timing.repl_exec_total_ms += repl_round_started.elapsed().as_millis() as u64;
                     let _ = self.repl.reset().await;
                     let surviving_jobs = self.jobs.active_summary().await;
                     let jobs_note = if surviving_jobs.is_empty() {
@@ -1084,6 +1124,8 @@ impl AgentSession {
                     stop_reason = StopReason::Cancelled;
                     break;
                 };
+                let repl_round_ms = repl_round_started.elapsed().as_millis() as u64;
+                timing.repl_exec_total_ms += repl_round_ms;
                 repl_calls += model_out.tool_calls.len();
                 self.rollup_subagent_usage(&mut turn_usage).await;
 
@@ -1105,7 +1147,9 @@ impl AgentSession {
 
                 self.log_trajectory(json!({
                     "ts": Utc::now().to_rfc3339(), "session_id": self.id, "step": step,
-                    "kind": "tool_step", "llm_ms": llm_ms, "usage": model_out.usage,
+                    "kind": "tool_step", "llm_ms": llm_ms, "ttft_ms": ttft_ms,
+                    "stream_body_ms": stream_body_ms, "repl_round_ms": repl_round_ms,
+                    "usage": model_out.usage,
                     "uncached_input": model_out.usage.uncached_input_tokens(),
                     "repl_calls": step_logs, "rewind": rewound_report,
                     "truncation_stats": &truncation_stats,
@@ -1132,10 +1176,12 @@ impl AgentSession {
                         "[seffle:step_cap] Step limit reached; tools are disabled for this final response. Summarize concisely what was accomplished, files modified, verification results, and any remaining items.",
                     )],
                 );
-                if let Ok(Some(sum_out)) = self
+                let sum_started = Instant::now();
+                if let Ok((Some(sum_out), sum_ttft)) = self
                     .request_model_step(&turn_state, &event_tx, &mut cancel_rx, false)
                     .await
                 {
+                    timing.record_llm_request(sum_started.elapsed().as_millis() as u64, sum_ttft);
                     turn_usage.add_assign(&sum_out.usage);
                     self.context.lock().await.record_usage(&sum_out.usage);
                     final_text = sum_out.assistant_text.clone();
@@ -1173,6 +1219,7 @@ impl AgentSession {
             cumulative_usage: self.context.lock().await.cumulative_usage().clone(),
             compaction_events,
             truncation_stats,
+            timing,
         };
         if let Some(tx) = &event_tx {
             let _ = tx.send(AgentEvent::TurnCompleted {
@@ -1345,28 +1392,46 @@ impl AgentSession {
         event_tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
         cancel_rx: &mut Option<watch::Receiver<bool>>,
         allow_tools: bool,
-    ) -> Result<Option<ModelTurnOutput>> {
+    ) -> Result<(Option<ModelTurnOutput>, Option<u64>)> {
+        let req_started = Instant::now();
         let (input_items, cache_breakpoint_indices) =
             self.context.lock().await.to_items_with_breakpoints();
         let (m_tx, mut m_rx) = mpsc::unbounded_channel();
         let ev_clone = event_tx.clone();
         let forward_task = tokio::spawn(async move {
+            let mut first_stream_ms: Option<u64> = None;
             while let Some(ev) = m_rx.recv().await {
-                if let Some(tx) = &ev_clone {
-                    match ev {
-                        ModelStreamEvent::TextDelta(delta) => {
+                match ev {
+                    ModelStreamEvent::TextDelta(delta) => {
+                        if first_stream_ms.is_none() && !delta.is_empty() {
+                            first_stream_ms = Some(req_started.elapsed().as_millis() as u64);
+                        }
+                        if let Some(tx) = &ev_clone {
                             let _ = tx.send(AgentEvent::TextDelta { delta });
                         }
-                        ModelStreamEvent::ReasoningDelta(delta) => {
+                    }
+                    ModelStreamEvent::ReasoningDelta(delta) => {
+                        if first_stream_ms.is_none() && !delta.is_empty() {
+                            first_stream_ms = Some(req_started.elapsed().as_millis() as u64);
+                        }
+                        if let Some(tx) = &ev_clone {
                             let _ = tx.send(AgentEvent::ReasoningDelta { delta });
                         }
-                        ModelStreamEvent::StreamReset => {
+                    }
+                    ModelStreamEvent::StreamReset => {
+                        first_stream_ms = None;
+                        if let Some(tx) = &ev_clone {
                             let _ = tx.send(AgentEvent::StreamReset);
                         }
-                        ModelStreamEvent::ToolCallDelta { .. } => {}
+                    }
+                    ModelStreamEvent::ToolCallDelta { .. } => {
+                        if first_stream_ms.is_none() {
+                            first_stream_ms = Some(req_started.elapsed().as_millis() as u64);
+                        }
                     }
                 }
             }
+            first_stream_ms
         });
 
         let req = ModelRequest {
@@ -1391,8 +1456,8 @@ impl AgentSession {
                 None
             }
         };
-        let _ = forward_task.await;
-        Ok(out)
+        let ttft_ms = forward_task.await.ok().flatten();
+        Ok((out, ttft_ms))
     }
 
     async fn execute_tool_calls(

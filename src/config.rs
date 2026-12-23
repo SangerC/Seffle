@@ -3,6 +3,38 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PromptProfile {
+    #[default]
+    Default,
+    /// Opt-in advisory grouped-reads guidance for multi-file code review & inspection workloads
+    /// (keeps raw source in REPL variables and targets ~5-7 inspection rounds).
+    GroupedReads,
+}
+
+impl PromptProfile {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PromptProfile::Default => "default",
+            PromptProfile::GroupedReads => "grouped-reads",
+        }
+    }
+}
+
+impl std::str::FromStr for PromptProfile {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "default" | "standard" => Ok(PromptProfile::Default),
+            "grouped-reads" | "grouped" | "review" => Ok(PromptProfile::GroupedReads),
+            other => Err(format!(
+                "unknown prompt profile '{other}' (expected default, grouped-reads)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReplMode {
@@ -344,6 +376,7 @@ pub struct SeffleConfig {
     pub reasoning_effort: Option<String>,
     pub verbosity: Option<String>,
     pub repl_mode: ReplMode,
+    pub prompt_profile: PromptProfile,
     pub tool_format: ToolFormat,
     pub auth: AuthPreference,
     pub auth_file: Option<PathBuf>,
@@ -401,12 +434,17 @@ impl Default for SeffleConfig {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(crate::sandbox::SandboxMode::DangerFullAccess);
+        let prompt_profile = std::env::var("SEFFLE_PROMPT_PROFILE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(PromptProfile::Default);
         Self {
             provider: ProviderPreference::Auto,
             model,
             reasoning_effort: std::env::var("SEFFLE_REASONING_EFFORT").ok(),
             verbosity: std::env::var("SEFFLE_VERBOSITY").ok(),
             repl_mode: ReplMode::Python,
+            prompt_profile,
             tool_format: ToolFormat::Auto,
             auth: AuthPreference::Auto,
             auth_file: std::env::var("SEFFLE_AUTH_FILE").ok().map(PathBuf::from),

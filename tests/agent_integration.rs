@@ -1087,3 +1087,89 @@ async fn opt_in_repl_var_recovery_across_restart_and_corrupt_file_fallback() {
     );
     mgr3.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn timing_breakdown_separates_ttft_stream_body_and_repl_and_prompt_profile_is_opt_in() {
+    use seffle::config::PromptProfile;
+
+    struct StreamingDelayModel {
+        seen_instructions: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl ModelClient for StreamingDelayModel {
+        async fn complete(
+            &self,
+            req: ModelRequest,
+            stream_tx: Option<mpsc::UnboundedSender<ModelStreamEvent>>,
+        ) -> Result<ModelTurnOutput> {
+            let count = {
+                let mut g = self.seen_instructions.lock().unwrap();
+                g.push(req.instructions.clone());
+                g.len()
+            };
+            // Sleep 60ms before first streamed delta (TTFT), then 60ms for stream body!
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            if let Some(tx) = &stream_tx {
+                let _ = tx.send(ModelStreamEvent::TextDelta("hi".to_string()));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            if count == 1 {
+                Ok(ScriptedModel::repl_turn(
+                    "timing_cell",
+                    "import time; time.sleep(0.08); print('repl_done')",
+                ))
+            } else {
+                Ok(ScriptedModel::final_turn("All timed."))
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = SeffleConfig::default();
+    cfg.cwd = dir.path().to_path_buf();
+    cfg.repl_mode = ReplMode::Python;
+    cfg.prompt_profile = PromptProfile::GroupedReads;
+    cfg.journal_dir = None;
+
+    let model = Arc::new(StreamingDelayModel {
+        seen_instructions: Mutex::new(Vec::new()),
+    });
+    let mut session = AgentSession::create(cfg.clone(), model.clone())
+        .await
+        .unwrap();
+    let summary = session.run_prompt("Review code", None).await.unwrap();
+    session.shutdown().await;
+
+    assert_eq!(summary.timing.llm_requests, 2);
+    assert_eq!(summary.timing.llm_ttft_samples, 2);
+    assert_eq!(summary.timing.inspection_rounds, 1);
+    assert!(
+        summary.timing.llm_ttft_total_ms >= 90,
+        "expected >=90ms total TTFT across 2 calls: {:?}",
+        summary.timing
+    );
+    assert!(
+        summary.timing.llm_stream_body_ms >= 90,
+        "expected >=90ms stream body time across 2 calls: {:?}",
+        summary.timing
+    );
+    assert!(
+        summary.timing.repl_exec_total_ms >= 60,
+        "expected >=60ms REPL execution time: {:?}",
+        summary.timing
+    );
+
+    // Grouped-reads guidance appears ONLY when opted in; default profile stays unchanged!
+    let grouped_instr = model.seen_instructions.lock().unwrap()[0].clone();
+    assert!(grouped_instr.contains("Aim for 5–7 inspection rounds"));
+
+    let default_model = Arc::new(ScriptedModel::new(vec![ScriptedModel::final_turn("ok")]));
+    cfg.prompt_profile = PromptProfile::Default;
+    let ws = seffle::workspace::WorkspaceFs::new(
+        cfg.cwd.clone(),
+        Arc::new(seffle::workspace::AllowAllPolicy),
+    );
+    let default_instr = seffle::prompt::build_instructions(&cfg, &ws, &[]);
+    assert!(!default_instr.contains("Aim for 5–7 inspection rounds"));
+    drop(default_model);
+}
