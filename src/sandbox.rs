@@ -4,7 +4,9 @@
 //! - **Linux:** Native in-kernel **Landlock LSM** (`landlock_create_ruleset`, `landlock_add_rule`,
 //!   `landlock_restrict_self`) applied via `pre_exec` on the child process and irreversibly
 //!   inherited by every subprocess/grandchild it spawns. Works on Linux 5.13+ (including WSL2 and
-//!   containers) with zero external binaries!
+//!   containers) with zero external binaries.
+//! - **macOS:** Native XNU **Seatbelt** (`/usr/bin/sandbox-exec`) with parameterized SBPL rules
+//!   (`-D W0=<canonical_path>`) irreversibly inherited by every child process.
 //! - **Fail-closed:** When `SandboxMode::WorkspaceWrite` or `SandboxMode::ReadOnly` is requested
 //!   and the host OS cannot enforce confinement, returns `SANDBOX_UNAVAILABLE` instead of silently
 //!   executing unconfined!
@@ -13,6 +15,7 @@ use anyhow::Result;
 #[cfg(not(target_os = "linux"))]
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
@@ -22,11 +25,11 @@ pub enum SandboxMode {
     /// No OS sandbox confinement (default for trusted local workspaces).
     #[default]
     DangerFullAccess,
-    /// OS-enforced confinement: read-only filesystem everywhere except `<cwd>`, `/tmp`, `/dev/null`,
-    /// and session-private scratch directories.
+    /// OS-enforced confinement: read-only filesystem everywhere except `<cwd>`, a private `0700`
+    /// `TMPDIR` scratch dir, `/dev/null`, and explicit extra writable paths.
     WorkspaceWrite,
     /// OS-enforced confinement: read-only everywhere (including `<cwd>`); writes allowed only to
-    /// `/tmp` and `/dev/null` for REPL stdout capture & compiler scratch files.
+    /// the private `0700` `TMPDIR` scratch dir, `/dev/null`, and explicit extra writable paths.
     ReadOnly,
 }
 
@@ -64,6 +67,15 @@ pub struct SandboxGuard {
     _ruleset_file: Option<std::fs::File>,
 }
 
+impl SandboxGuard {
+    fn empty() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            _ruleset_file: None,
+        }
+    }
+}
+
 /// Human-readable status of OS sandboxing on this host (shown in `seffle doctor`).
 pub fn backend_status() -> String {
     #[cfg(target_os = "linux")]
@@ -74,13 +86,22 @@ pub fn backend_status() -> String {
         }
         return "unavailable (Linux kernel lacks Landlock LSM)".to_string();
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        "unavailable (OS sandbox currently requires Linux Landlock 5.13+)".to_string()
+        if Path::new("/usr/bin/sandbox-exec").is_file() {
+            return "ok (macOS Seatbelt sandbox-exec)".to_string();
+        }
+        return "unavailable (/usr/bin/sandbox-exec missing)".to_string();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        "unavailable (OS sandbox supported on Linux Landlock 5.13+ and macOS Seatbelt)".to_string()
     }
 }
 
 /// Create a `0700` session/worker-private scratch directory for confined `TMPDIR` usage.
+/// Canonicalized immediately so macOS `/var/folders` symlinks resolve to `/private/var/folders`
+/// for Seatbelt vnode matching.
 pub fn make_private_scratch_dir(prefix: &str) -> Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir)?;
@@ -89,40 +110,49 @@ pub fn make_private_scratch_dir(prefix: &str) -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
-    Ok(dir)
+    Ok(std::fs::canonicalize(&dir).unwrap_or(dir))
 }
 
-/// Apply fail-closed OS confinement to a `tokio::process::Command` before spawning.
+/// Build a `tokio::process::Command` with fail-closed OS confinement applied.
 ///
-/// The returned `SandboxGuard` MUST be kept alive until `cmd.spawn()` returns so the kernel
+/// The returned `SandboxGuard` MUST be kept alive until `cmd.spawn()` returns so any kernel
 /// ruleset descriptor stays open across `fork()`/`pre_exec()`.
 ///
 /// Unlike coarse `/tmp` allowlists, confined processes only get write access to `cwd` (in
 /// `WorkspaceWrite`), the private `scratch_dir` (exposed via `TMPDIR`), explicit `extra_writable`
-/// paths, and `/dev/null` — keeping the rest of `/tmp` and the host filesystem strictly read-only.
-pub fn confine_command(
-    cmd: &mut Command,
+/// paths, and standard device nodes (`/dev/null`, `/dev/zero`, PTY devices) — keeping the rest
+/// of `/tmp` and the host filesystem strictly read-only.
+pub fn confined_command<S, I, A>(
+    program: S,
+    args: I,
     cwd: &Path,
     scratch_dir: Option<&Path>,
     extra_writable: &[PathBuf],
     mode: SandboxMode,
-) -> Result<SandboxGuard> {
+) -> Result<(Command, SandboxGuard)>
+where
+    S: AsRef<OsStr>,
+    I: IntoIterator<Item = A>,
+    A: AsRef<OsStr>,
+{
     if !mode.is_confined() {
-        return Ok(SandboxGuard {
-            #[cfg(target_os = "linux")]
-            _ruleset_file: None,
-        });
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        return Ok((cmd, SandboxGuard::empty()));
     }
 
     #[cfg(target_os = "linux")]
     {
+        let mut cmd = Command::new(program);
+        cmd.args(args);
         let mut required_writable = Vec::new();
         if mode == SandboxMode::WorkspaceWrite {
             required_writable.push(cwd.to_path_buf());
         }
         if let Some(scratch) = scratch_dir {
-            cmd.env("TMPDIR", scratch);
-            required_writable.push(scratch.to_path_buf());
+            let canon = std::fs::canonicalize(scratch).unwrap_or_else(|_| scratch.to_path_buf());
+            cmd.env("TMPDIR", &canon);
+            required_writable.push(canon);
         }
         for p in extra_writable {
             required_writable.push(p.clone());
@@ -138,19 +168,112 @@ pub fn confine_command(
         unsafe {
             cmd.pre_exec(move || linux_landlock::restrict_self_in_child(fd));
         }
-        return Ok(SandboxGuard {
-            _ruleset_file: Some(ruleset),
-        });
+        return Ok((
+            cmd,
+            SandboxGuard {
+                _ruleset_file: Some(ruleset),
+            },
+        ));
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = (cmd, cwd, scratch_dir, extra_writable);
+        const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+        if !Path::new(SANDBOX_EXEC).is_file() {
+            bail!(
+                "SANDBOX_UNAVAILABLE: OS-level `--sandbox {}` requires {SANDBOX_EXEC}, which was not found.",
+                mode.as_str()
+            );
+        }
+
+        let mut writable_entries: Vec<(PathBuf, bool)> = Vec::new();
+        if mode == SandboxMode::WorkspaceWrite {
+            let canon = std::fs::canonicalize(cwd)?;
+            let is_dir = std::fs::metadata(&canon)?.is_dir();
+            writable_entries.push((canon, is_dir));
+        }
+        let mut tmpdir_env: Option<PathBuf> = None;
+        if let Some(scratch) = scratch_dir {
+            let canon = std::fs::canonicalize(scratch)?;
+            let is_dir = std::fs::metadata(&canon)?.is_dir();
+            tmpdir_env = Some(canon.clone());
+            writable_entries.push((canon, is_dir));
+        }
+        for p in extra_writable {
+            let canon = std::fs::canonicalize(p)?;
+            let is_dir = std::fs::metadata(&canon)?.is_dir();
+            writable_entries.push((canon, is_dir));
+        }
+
+        let (profile, params) = build_macos_seatbelt_profile(&writable_entries)?;
+        let mut cmd = Command::new(SANDBOX_EXEC);
+        for kv in params {
+            cmd.arg("-D").arg(kv);
+        }
+        cmd.arg("-p").arg(profile);
+        cmd.arg("--");
+        cmd.arg(program);
+        cmd.args(args);
+        if let Some(tmp) = tmpdir_env {
+            cmd.env("TMPDIR", tmp);
+        }
+        return Ok((cmd, SandboxGuard::empty()));
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (program, args, cwd, scratch_dir, extra_writable);
         bail!(
-            "SANDBOX_UNAVAILABLE: OS-level `--sandbox {}` requires Linux Landlock (5.13+). Run inside Linux/WSL2 or a container, or omit `--sandbox`.",
+            "SANDBOX_UNAVAILABLE: OS-level `--sandbox {}` requires Linux Landlock (5.13+) or macOS Seatbelt. Run inside Linux/WSL2, macOS, or a container, or omit `--sandbox`.",
             mode.as_str()
         );
     }
+}
+
+/// Pure Seatbelt SBPL profile + `-D` parameter builder.
+/// Compiled on all platforms so its output is unit-tested everywhere (including Linux CI).
+///
+/// Security model (mirrors Linux Landlock):
+/// - `(allow default)` keeps read/exec/IPC/Mach/sysctl working reliably for compilers, Python,
+///   Node, git, and Xcode tools.
+/// - `(deny file-write*)` blocks all filesystem mutations globally.
+/// - Specific `(allow file-write* ...)` clauses re-enable writes ONLY to standard stdio/PTY
+///   devices and the exact canonicalized writable paths passed via `-D W{i}=<path>`.
+/// - Paths are bound via `-D` parameters (`(param "W{i}")`) rather than interpolated into SBPL
+///   source, making arbitrary characters (spaces, quotes, parentheses, backslashes) in directory
+///   names immune to SBPL injection.
+#[allow(dead_code)]
+fn build_macos_seatbelt_profile(writable_paths: &[(PathBuf, bool)]) -> Result<(String, Vec<String>)> {
+    let mut profile = String::from(
+        "(version 1)\n\
+         (allow default)\n\
+         (deny file-write*)\n\
+         (allow file-write*\n\
+           (literal \"/dev/null\")\n\
+           (literal \"/dev/zero\")\n\
+           (literal \"/dev/dtracehelper\")\n\
+           (literal \"/dev/tty\")\n\
+           (literal \"/dev/ptmx\")\n\
+           (regex #\"^/dev/ttys[0-9]+$\")\n",
+    );
+    let mut params = Vec::with_capacity(writable_paths.len());
+    for (idx, (path, is_dir)) in writable_paths.iter().enumerate() {
+        let s = path.to_str().ok_or_else(|| {
+            anyhow::anyhow!(
+                "SANDBOX_UNAVAILABLE: non-UTF-8 writable path cannot be passed to macOS sandbox-exec: {}",
+                path.display()
+            )
+        })?;
+        if s.contains('\0') {
+            anyhow::bail!("SANDBOX_UNAVAILABLE: NUL byte in sandbox writable path");
+        }
+        let key = format!("W{idx}");
+        let matcher = if *is_dir { "subpath" } else { "literal" };
+        profile.push_str(&format!("  ({matcher} (param \"{key}\"))\n"));
+        params.push(format!("{key}={s}"));
+    }
+    profile.push_str(")\n");
+    Ok((profile, params))
 }
 
 #[cfg(target_os = "linux")]
@@ -266,7 +389,11 @@ mod linux_landlock {
         let ruleset = unsafe { File::from_raw_fd(ruleset_fd as i32) };
 
         // 1. Grant read + execute across `/` so interpreters, shared libs, and tools work.
-        add_path_rule(ruleset.as_raw_fd(), PathBuf::from("/"), FS_READ_ONLY_DIR & handled)?;
+        add_path_rule(
+            ruleset.as_raw_fd(),
+            PathBuf::from("/"),
+            FS_READ_ONLY_DIR & handled,
+        )?;
 
         // 2. Grant full write access ONLY to required writable paths (`cwd`, private scratch dir).
         for p in required_writable {
@@ -328,13 +455,7 @@ mod linux_landlock {
         if rc1 != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let rc2 = unsafe {
-            syscall(
-                SYS_LANDLOCK_RESTRICT_SELF,
-                ruleset_fd as i64,
-                0u64,
-            )
-        };
+        let rc2 = unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd as i64, 0u64) };
         if rc2 != 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -351,7 +472,10 @@ mod tests {
 
     #[test]
     fn sandbox_mode_parsing() {
-        assert_eq!("off".parse::<SandboxMode>().unwrap(), SandboxMode::DangerFullAccess);
+        assert_eq!(
+            "off".parse::<SandboxMode>().unwrap(),
+            SandboxMode::DangerFullAccess
+        );
         assert_eq!(
             "workspace-write".parse::<SandboxMode>().unwrap(),
             SandboxMode::WorkspaceWrite
@@ -361,5 +485,36 @@ mod tests {
             SandboxMode::ReadOnly
         );
         assert!("invalid".parse::<SandboxMode>().is_err());
+    }
+
+    #[test]
+    fn macos_seatbelt_profile_uses_parameterized_rules_and_rejects_nul() {
+        let (profile, params) = build_macos_seatbelt_profile(&[
+            (PathBuf::from("/Users/dev/My \"Weird\" (Repo)"), true),
+            (PathBuf::from("/private/var/folders/ab/tmp/seffle-py-1"), true),
+            (PathBuf::from("/private/tmp/single.log"), false),
+        ])
+        .unwrap();
+
+        assert!(profile.starts_with("(version 1)\n(allow default)\n(deny file-write*)\n"));
+        assert!(profile.contains("(literal \"/dev/null\")"));
+        assert!(profile.contains("(subpath (param \"W0\"))"));
+        assert!(profile.contains("(subpath (param \"W1\"))"));
+        assert!(profile.contains("(literal (param \"W2\"))"));
+        // Directory name with quotes/parens must NEVER appear raw inside SBPL source!
+        assert!(!profile.contains("Weird"));
+        assert_eq!(
+            params,
+            vec![
+                "W0=/Users/dev/My \"Weird\" (Repo)".to_string(),
+                "W1=/private/var/folders/ab/tmp/seffle-py-1".to_string(),
+                "W2=/private/tmp/single.log".to_string(),
+            ]
+        );
+
+        // NUL byte in path must fail closed!
+        assert!(
+            build_macos_seatbelt_profile(&[(PathBuf::from("/tmp/bad\0path"), true)]).is_err()
+        );
     }
 }

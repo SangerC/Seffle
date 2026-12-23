@@ -55,11 +55,11 @@ seffle acp
 # Opt in to repo-local `.mcp.json` and `.venv` for trusted repositories (disabled by default)
 seffle --trust-repo run "Run tests and list configured MCP tools"
 
-# Fail-closed OS sandbox confinement on Linux 5.13+ / WSL2 (native kernel Landlock LSM, zero extra binaries)
+# Fail-closed OS sandbox confinement on Linux 5.13+ / WSL2 (Landlock LSM) and macOS (Seatbelt)
 seffle --sandbox workspace-write run "Fix the failing unit test"
 seffle --sandbox read-only run "Audit this repository without modifying any files"
 ```
 
 ## Security & Sandboxing
 
-By default, Seffle runs model-generated code directly in a local REPL for low friction in trusted workspaces. On Linux 5.13+ / WSL2, pass `--sandbox workspace-write` (writes confined to `<cwd>` and a private `0700` scratch dir; everything else read-only) or `--sandbox read-only` (kernel-enforced read-only filesystem) for fail-closed OS-level confinement via native **Linux Landlock LSM** (inherited irreversibly by all child processes). On platforms without Landlock, `--sandbox` fails closed rather than running unconfined — use a container or VM there. Repo-local `.mcp.json` files and `.venv`/`venv`/`.env` interpreters are ignored unless `--trust-repo` (or `--trust-repo-mcp` / `--trust-repo-env`) is passed, and harness API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CODEX_API_KEY`, `SEFFLE_DAEMON_TOKEN`) are scrubbed from child REPL, job, and MCP environments. See [SECURITY.md](SECURITY.md) for details.
+By default, Seffle runs model-generated code directly in a local REPL for low friction in trusted workspaces. On **Linux 5.13+ / WSL2** (native **Landlock LSM**) and **macOS** (native **Seatbelt** `/usr/bin/sandbox-exec`), pass `--sandbox workspace-write` (writes confined to `<cwd>` and a private `0700` `TMPDIR` scratch dir; everything else read-only) or `--sandbox read-only` (kernel-enforced read-only filesystem) for fail-closed OS-level confinement inherited irreversibly by all child processes. On unsupported platforms, `--sandbox` fails closed rather than running unconfined — use a container or VM there. Repo-local `.mcp.json` files and `.venv`/`venv`/`.env` interpreters are ignored unless `--trust-repo` (or `--trust-repo-mcp` / `--trust-repo-env`) is passed, and harness API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CODEX_API_KEY`, `SEFFLE_DAEMON_TOKEN`) are scrubbed from child REPL, job, and MCP environments. See [SECURITY.md](SECURITY.md) for details.

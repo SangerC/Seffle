@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::time::{Duration, Instant};
 
 const JS_WORKER_SCRIPT: &str = include_str!("js_worker.mjs");
@@ -93,12 +93,18 @@ async fn spawn_js_worker(
     scratch_dir: Option<&Path>,
 ) -> Result<(Child, ChildStdin, tokio::io::Lines<BufReader<ChildStdout>>)> {
     let detected = crate::workspace::DetectedEnv::detect_opts(cwd, trust_repo_env);
-    let mut cmd = Command::new("node");
+    let (mut cmd, _sb_guard) = crate::sandbox::confined_command(
+        "node",
+        ["--input-type=module", "-e", JS_WORKER_SCRIPT],
+        cwd,
+        scratch_dir,
+        &[],
+        sandbox_mode,
+    )?;
     for key in crate::config::SCRUBBED_CHILD_ENV_KEYS {
         cmd.env_remove(key);
     }
-    cmd.args(["--input-type=module", "-e", JS_WORKER_SCRIPT])
-        .current_dir(cwd)
+    cmd.current_dir(cwd)
         .envs(detected.env_overrides())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -108,14 +114,6 @@ async fn spawn_js_worker(
     {
         cmd.process_group(0);
     }
-
-    let _sb_guard = crate::sandbox::confine_command(
-        &mut cmd,
-        cwd,
-        scratch_dir,
-        &[],
-        sandbox_mode,
-    )?;
 
     let mut child = cmd
         .spawn()

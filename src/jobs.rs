@@ -247,7 +247,15 @@ impl JobSupervisor {
         let stdout_log_path = self.log_dir.join(format!("{id}.stdout.log"));
         let stderr_log_path = self.log_dir.join(format!("{id}.stderr.log"));
 
-        let mut cmd = shell_command(&command, pty);
+        let (prog, args) = shell_command_parts(&command, pty);
+        let (mut cmd, _sb_guard) = crate::sandbox::confined_command(
+            prog,
+            args,
+            &self.default_cwd,
+            Some(&self.scratch_dir),
+            &[],
+            self.sandbox_mode,
+        )?;
         for key in crate::config::SCRUBBED_CHILD_ENV_KEYS {
             cmd.env_remove(key);
         }
@@ -262,14 +270,6 @@ impl JobSupervisor {
         {
             cmd.process_group(0);
         }
-
-        let _sb_guard = crate::sandbox::confine_command(
-            &mut cmd,
-            &self.default_cwd,
-            Some(&self.scratch_dir),
-            &[],
-            self.sandbox_mode,
-        )?;
 
         let mut child = cmd
             .spawn()
@@ -1174,33 +1174,48 @@ pub async fn terminate_process_tree(pid: Option<u32>, child: &mut tokio::process
     let _ = child.wait().await;
 }
 
-fn shell_command(command: &str, pty: bool) -> Command {
+fn shell_command_parts(command: &str, pty: bool) -> (&'static str, Vec<String>) {
     #[cfg(windows)]
     {
         let _ = pty;
-        let mut c = Command::new("powershell");
-        c.args(["-NoProfile", "-Command", command]);
-        c
+        (
+            "powershell",
+            vec![
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                command.to_string(),
+            ],
+        )
     }
     #[cfg(not(windows))]
     {
         #[cfg(target_os = "linux")]
         if pty && Path::new("/usr/bin/script").is_file() {
-            let mut c = Command::new("/usr/bin/script");
-            c.args(["-qefc", command, "/dev/null"]);
-            return c;
+            return (
+                "/usr/bin/script",
+                vec![
+                    "-qefc".to_string(),
+                    command.to_string(),
+                    "/dev/null".to_string(),
+                ],
+            );
         }
         #[cfg(target_os = "macos")]
         if pty && Path::new("/usr/bin/script").is_file() {
-            let mut c = Command::new("/usr/bin/script");
-            c.args(["-q", "/dev/null", "bash", "-c", command]);
-            return c;
+            return (
+                "/usr/bin/script",
+                vec![
+                    "-q".to_string(),
+                    "/dev/null".to_string(),
+                    "bash".to_string(),
+                    "-c".to_string(),
+                    command.to_string(),
+                ],
+            );
         }
         let _ = pty;
         // Use non-login `bash -c` so `/etc/profile` never wipes `DetectedEnv` PATH overrides.
-        let mut c = Command::new("bash");
-        c.args(["-c", command]);
-        c
+        ("bash", vec!["-c".to_string(), command.to_string()])
     }
 }
 

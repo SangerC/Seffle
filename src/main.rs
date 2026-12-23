@@ -86,7 +86,7 @@ struct Cli {
     #[arg(long, env = "SEFFLE_TRUST_REPO", value_parser = clap::builder::BoolishValueParser::new())]
     trust_repo: bool,
 
-    /// Fail-closed OS sandbox confinement: off | workspace-write | read-only (Linux Landlock LSM)
+    /// Fail-closed OS sandbox confinement: off | workspace-write | read-only (Linux Landlock / macOS Seatbelt)
     #[arg(long, env = "SEFFLE_SANDBOX", default_value = "off")]
     sandbox: SandboxMode,
 

@@ -9,7 +9,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{oneshot, watch};
 use tokio::time::{Duration, Instant};
 
@@ -92,13 +92,18 @@ async fn spawn_bash(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "seffle".to_string());
 
-    let mut cmd = Command::new("bash");
+    let (mut cmd, _sb_guard) = crate::sandbox::confined_command(
+        "bash",
+        ["--norc", "--noprofile"],
+        cwd,
+        Some(out_dir),
+        &[],
+        sandbox_mode,
+    )?;
     for key in crate::config::SCRUBBED_CHILD_ENV_KEYS {
         cmd.env_remove(key);
     }
-    cmd.arg("--norc")
-        .arg("--noprofile")
-        .current_dir(cwd)
+    cmd.current_dir(cwd)
         .envs(detected_env.env_overrides())
         .env("SEFFLE_OUT", out_dir)
         .env("SEFFLE_BIN", &self_bin)
@@ -110,14 +115,6 @@ async fn spawn_bash(
     {
         cmd.process_group(0);
     }
-
-    let _sb_guard = crate::sandbox::confine_command(
-        &mut cmd,
-        cwd,
-        Some(out_dir),
-        &[],
-        sandbox_mode,
-    )?;
 
     let mut child = cmd
         .spawn()

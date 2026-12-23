@@ -139,13 +139,19 @@ async fn spawn_python_worker(
 
     let mut last_err = None;
     for bin in candidates {
-        let mut cmd = Command::new(&bin);
+        // `-I` isolates cwd/PYTHONPATH shadowing; `-X utf8` enforces UTF-8 even with `-I` (incl. Windows).
+        let (mut cmd, _sb_guard) = crate::sandbox::confined_command(
+            &bin,
+            ["-I", "-X", "utf8", "-u", "-c", WORKER_SCRIPT],
+            cwd,
+            scratch_dir,
+            &[],
+            sandbox_mode,
+        )?;
         for key in crate::config::SCRUBBED_CHILD_ENV_KEYS {
             cmd.env_remove(key);
         }
-        // `-I` isolates cwd/PYTHONPATH shadowing; `-X utf8` enforces UTF-8 even with `-I` (incl. Windows).
-        cmd.args(["-I", "-X", "utf8", "-u", "-c", WORKER_SCRIPT])
-            .current_dir(cwd)
+        cmd.current_dir(cwd)
             .envs(detected.env_overrides())
             .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
@@ -156,14 +162,6 @@ async fn spawn_python_worker(
         {
             cmd.process_group(0);
         }
-
-        let _sb_guard = crate::sandbox::confine_command(
-            &mut cmd,
-            cwd,
-            scratch_dir,
-            &[],
-            sandbox_mode,
-        )?;
 
         match cmd.spawn() {
             Ok(mut child) => {
@@ -642,9 +640,9 @@ mod tests {
         assert_eq!(seq_res.value.as_deref(), Some("3"));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
-    async fn landlock_sandbox_confines_python_repl_and_jobs() {
+    async fn os_sandbox_confines_python_repl_and_jobs() {
         use crate::jobs::{JobStatus, JobSupervisor};
         use crate::sandbox::SandboxMode;
 
