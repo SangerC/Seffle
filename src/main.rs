@@ -840,12 +840,16 @@ async fn print_cli_events(mut rx: mpsc::UnboundedReceiver<AgentEvent>, mode: Rep
                     }
                 );
             }
+            AgentEvent::ReplOpObserved { .. } => {}
             AgentEvent::ReplFinished { output, .. } => {
                 let preview = output.format_for_model(mode, 600, None);
                 eprintln!(
                     "[repl out cell={} {}ms]\n{preview}",
                     output.cell_index, output.duration_ms
                 );
+            }
+            AgentEvent::SubagentEvent { kind, snapshot, .. } => {
+                eprintln!("[subagent {} {:?}]", snapshot.id, kind);
             }
             AgentEvent::ContextRewound { report } => {
                 eprintln!(

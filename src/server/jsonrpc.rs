@@ -370,6 +370,9 @@ impl SeffleDaemon {
                     "context_control": ["stats", "checkpoint", "rewind", "compact"],
                     "reactive_jobs": true,
                     "subagents_as_code": true,
+                    "subagent_control": true,
+                    "cell_operations": true,
+                    "repl_var_recovery": true,
                     "mcp_as_code": true,
                     "session_journal": true,
                     "mid_turn_steering": true
@@ -451,6 +454,49 @@ impl SeffleDaemon {
                     .to_string();
                 self.manager.steer(session_id, text).await?;
                 Ok(json!({ "queued": true }))
+            }
+            "subagent/list" => {
+                let session_id = params
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing session_id"))?;
+                let children = self.manager.list_subagents(session_id).await?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "subagents": children
+                }))
+            }
+            "subagent/cancel" => {
+                let session_id = params
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing session_id"))?;
+                let agent_id = params
+                    .get("agent_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing agent_id"))?;
+                let res = self.manager.cancel_subagent(session_id, agent_id).await?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "subagent/steer" => {
+                let session_id = params
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing session_id"))?;
+                let agent_id = params
+                    .get("agent_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing agent_id"))?;
+                let text = params
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing text"))?
+                    .to_string();
+                let res = self
+                    .manager
+                    .steer_subagent(session_id, agent_id, text)
+                    .await?;
+                Ok(serde_json::to_value(res)?)
             }
             "session/eval" => {
                 let session_id = params

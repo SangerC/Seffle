@@ -1,4 +1,4 @@
-use crate::agent::AgentSession;
+use crate::agent::{AgentSession, CompactionEvent, OutputTruncationStats};
 use crate::config::{ReplMode, SeffleConfig};
 use crate::llm::{ModelClient, TokenUsage};
 use crate::sandbox::SandboxMode;
@@ -46,6 +46,10 @@ pub struct BenchRunResult {
     pub verify_output: String,
     /// Runner startup/execution error, kept distinct from task verification failure.
     pub error: Option<String>,
+    #[serde(default)]
+    pub compaction_events: Vec<CompactionEvent>,
+    #[serde(default)]
+    pub truncation_stats: OutputTruncationStats,
 }
 
 pub async fn run_suite(
@@ -157,6 +161,8 @@ async fn run_seffle_task(
                 usage: summary.turn_usage,
                 verify_output,
                 error: None,
+                compaction_events: summary.compaction_events,
+                truncation_stats: summary.truncation_stats,
             }
         }
         Err(e) => BenchRunResult {
@@ -174,6 +180,8 @@ async fn run_seffle_task(
             usage: TokenUsage::default(),
             verify_output: String::new(),
             error: Some(format!("{e:#}")),
+            compaction_events: Vec::new(),
+            truncation_stats: OutputTruncationStats::default(),
         },
     }
 }
@@ -300,6 +308,8 @@ async fn run_codex_task_with_bin(
                     usage,
                     verify_output: String::new(),
                     error: Some(err_msg),
+                    compaction_events: Vec::new(),
+                    truncation_stats: OutputTruncationStats::default(),
                 };
             }
 
@@ -320,6 +330,8 @@ async fn run_codex_task_with_bin(
                     error: Some(format!(
                         "`{codex_bin}` exited 0 without emitting a `turn.completed` event"
                     )),
+                    compaction_events: Vec::new(),
+                    truncation_stats: OutputTruncationStats::default(),
                 };
             }
 
@@ -339,6 +351,8 @@ async fn run_codex_task_with_bin(
                 usage,
                 verify_output,
                 error: None,
+                compaction_events: Vec::new(),
+                truncation_stats: OutputTruncationStats::default(),
             }
         }
         Err(e) => BenchRunResult {
@@ -355,6 +369,8 @@ async fn run_codex_task_with_bin(
             usage: TokenUsage::default(),
             verify_output: String::new(),
             error: Some(format!("failed to spawn `{codex_bin}`: {e}")),
+            compaction_events: Vec::new(),
+            truncation_stats: OutputTruncationStats::default(),
         },
     }
 }

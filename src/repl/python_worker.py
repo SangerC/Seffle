@@ -373,6 +373,33 @@ class _CtxApi:
     def vars(self) -> Dict[str, Any]:
         return _summarize_user_vars()
 
+    def save_vars(self, names: Any) -> Dict[str, Any]:
+        if isinstance(names, str):
+            req = [names]
+        else:
+            req = [str(n) for n in (names or [])]
+        payload: Dict[str, Any] = {}
+        skipped: List[str] = []
+        for k in req:
+            if not k or k in _BUILTIN_NAMES or not k.isidentifier() or k.startswith("__"):
+                skipped.append(f"{k} (invalid/builtin name)")
+                continue
+            if k not in _NS:
+                skipped.append(f"{k} (not defined)")
+                continue
+            val = _NS[k]
+            try:
+                # Validate strict JSON compatibility without executing code or pickling.
+                encoded = json.dumps(val, allow_nan=False)
+                payload[k] = json.loads(encoded)
+            except Exception as exc:
+                skipped.append(f"{k} (not JSON-serializable: {type(val).__name__}: {exc})")
+        res = _host_call("ctx.save_vars", {"vars": payload, "skipped": skipped})
+        return res
+
+    def saved_vars(self) -> Dict[str, Any]:
+        return _host_call("ctx.saved_vars")
+
 
 class _JobsApi:
     def spawn(self, command: str, cwd: Optional[str] = None, pty: bool = False) -> Dict[str, Any]:
@@ -642,6 +669,21 @@ def main() -> None:
             _send({"type": "eval_result", "result": _eval_cell(int(msg["cell_index"]), msg["code"])})
         elif mtype == "memory_manifest":
             _send({"type": "memory_manifest_result", "manifest": _format_memory_manifest(msg.get("keep_vars"))})
+        elif mtype == "restore_vars":
+            raw_vars = msg.get("vars") or {}
+            restored: List[str] = []
+            skipped: List[str] = []
+            if isinstance(raw_vars, dict):
+                for k, v in raw_vars.items():
+                    ks = str(k)
+                    if not ks or ks in _BUILTIN_NAMES or not ks.isidentifier() or ks.startswith("__"):
+                        skipped.append(f"{ks} (invalid/builtin name)")
+                        continue
+                    _NS[ks] = v
+                    restored.append(ks)
+            restored.sort()
+            skipped.sort()
+            _send({"type": "restore_vars_result", "restored": restored, "skipped": skipped})
         elif mtype == "reset":
             _init_namespace()
             _send({"type": "reset_ok"})

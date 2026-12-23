@@ -42,7 +42,7 @@ def wait(jobs=None, agents=None, until: str | None = None, wait_all: bool = Fals
 def yield_until(jobs=None, agents=None, until: str | None = None, wait_all: bool = False, timeout_ms: int = 300000) -> dict: ...
 # jobs.{spawn(command, cwd=None, pty=False), wait, tail, output, list, kill}
 # agents.{spawn(task, cwd=None, model=None, mode=None, max_steps=24, inherit_prefix=False), wait, status, list, cancel}
-# ctx.{stats(), vars(), checkpoint(name, include_current=True), rewind(target, summary, keep_vars=None), compact(summary, keep_vars=None)}
+# ctx.{stats(), vars(), save_vars(names), saved_vars(), checkpoint(name, include_current=True), rewind(target, summary, keep_vars=None), compact(summary, keep_vars=None)}
 ```",
         ReplMode::Js => "\
 REPL Mode: persistent Node.js (`repl` tool; top-level `await`, `require`, `process`, and concurrent `Promise.all`/`Promise.race` supported; global variables and `out[cell_idx]` persist across turns).

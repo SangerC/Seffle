@@ -1,5 +1,7 @@
 use crate::config::{ReplMode, SeffleConfig, model_context_limit};
-use crate::context::{BlockKind, ContextManager, ContextSnapshot, ContextStats, RewindReport};
+use crate::context::{
+    BlockKind, ContextManager, ContextSnapshot, ContextStats, RewindReport, RewindTarget,
+};
 use crate::jobs::JobSupervisor;
 use crate::llm::{
     ContextItem, ImageAttachment, ModelClient, ModelRequest, ModelStreamEvent, ModelTurnOutput,
@@ -7,9 +9,9 @@ use crate::llm::{
 };
 use crate::mcp::McpManager;
 use crate::prompt::{build_instructions, format_wake_event, truncate_label};
-use crate::repl::{EvalOutput, HostBridge, ReplBackend, spawn_repl_with_sandbox};
+use crate::repl::{EvalOutput, HostBridge, OutputFormatMetrics, ReplBackend, spawn_repl_with_sandbox};
 use crate::sandbox::SandboxMode;
-use crate::subagents::SubagentSupervisor;
+use crate::subagents::{SubagentEventKind, SubagentSnapshot, SubagentSupervisor};
 use crate::wait::{SteerQueue, WaitSpec, WakeMux, WakeResult};
 use crate::workspace::{
     AllowAllPolicy, PolicyEngine, ReadOnlyPolicy, WorkspaceBoundaryPolicy, WorkspaceFs,
@@ -19,10 +21,129 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
+
+/// Maximum private JSON size stored by opt-in `ctx.save_vars(names)` per session (256 KiB).
+const MAX_SAVED_VARS_BYTES: usize = 256 * 1024;
+const MAX_SAVED_VARS_COUNT: usize = 64;
+const MAX_DETAILED_CELL_OPS: usize = 24;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedCellOp {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub duration_ms: u64,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CellOpsSummary {
+    pub total_ops: usize,
+    pub operations: Vec<ObservedCellOp>,
+    pub counts_by_kind: BTreeMap<String, usize>,
+    pub truncated_ops: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionKind {
+    ExplicitRewind,
+    ExplicitCompact,
+    AutoHardCompact,
+    OverflowRecovery,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactionEvent {
+    pub kind: CompactionKind,
+    pub step: usize,
+    pub target_label: String,
+    pub collapsed_blocks: usize,
+    pub estimated_tokens_freed: isize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_usage: Option<TokenUsage>,
+    pub handoff_latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_request_input_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_request_cached_input_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_request_uncached_input_tokens: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OutputTruncationStats {
+    pub repl_cells_total: usize,
+    pub truncated_cells: usize,
+    pub raw_output_bytes: usize,
+    pub sent_output_bytes: usize,
+    pub truncated_bytes: usize,
+}
+
+impl OutputTruncationStats {
+    pub fn record(&mut self, m: &OutputFormatMetrics) {
+        self.repl_cells_total += 1;
+        if m.was_truncated {
+            self.truncated_cells += 1;
+        }
+        self.raw_output_bytes += m.raw_bytes;
+        self.sent_output_bytes += m.sent_bytes;
+        self.truncated_bytes += m.truncated_bytes;
+    }
+}
+
+struct CellOpCollector {
+    call_id: String,
+    step: usize,
+    summary: CellOpsSummary,
+    event_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
+}
+
+impl CellOpCollector {
+    fn new(
+        call_id: String,
+        step: usize,
+        event_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
+    ) -> Self {
+        Self {
+            call_id,
+            step,
+            summary: CellOpsSummary::default(),
+            event_tx,
+        }
+    }
+
+    fn record(&mut self, op: ObservedCellOp) {
+        self.summary.total_ops += 1;
+        *self
+            .summary
+            .counts_by_kind
+            .entry(op.kind.clone())
+            .or_insert(0) += 1;
+        if self.summary.operations.len() < MAX_DETAILED_CELL_OPS {
+            self.summary.operations.push(op.clone());
+            if let Some(tx) = &self.event_tx {
+                let _ = tx.send(AgentEvent::ReplOpObserved {
+                    call_id: self.call_id.clone(),
+                    step: self.step,
+                    op,
+                });
+            }
+        } else {
+            self.summary.truncated_ops += 1;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,11 +161,24 @@ pub enum AgentEvent {
     /// Emitted when a transient mid-stream failure triggers a retry so consumers clear partial output.
     StreamReset,
     ReplStarted { call_id: String, step: usize, code: String },
-    ReplFinished { call_id: String, step: usize, output: EvalOutput },
+    /// Structured host-observed operation inside a batched REPL cell (zero tokens added to model).
+    ReplOpObserved { call_id: String, step: usize, op: ObservedCellOp },
+    ReplFinished {
+        call_id: String,
+        step: usize,
+        output: EvalOutput,
+        #[serde(default)]
+        ops: CellOpsSummary,
+    },
     ContextRewound { report: RewindReport },
     YieldWaiting { spec: WaitSpec },
     YieldWoke { result: WakeResult },
     SteeringInjected { text: String },
+    SubagentEvent {
+        parent_session_id: String,
+        kind: SubagentEventKind,
+        snapshot: SubagentSnapshot,
+    },
     TurnCompleted { summary: TurnSummary },
 }
 
@@ -59,11 +193,18 @@ pub struct TurnSummary {
     pub duration_ms: u64,
     pub turn_usage: TokenUsage,
     pub cumulative_usage: TokenUsage,
+    #[serde(default)]
+    pub compaction_events: Vec<CompactionEvent>,
+    #[serde(default)]
+    pub truncation_stats: OutputTruncationStats,
 }
 
 /// Thin prefix router delegating each capability family to its owning module.
-/// Offloads synchronous filesystem I/O onto `spawn_blocking` and threads cooperative `cancel_rx`.
+/// Offloads synchronous filesystem I/O onto `spawn_blocking`, threads cooperative `cancel_rx`,
+/// handles opt-in bounded JSON var persistence, and observes host-bridge ops for ACP clients.
 struct SessionBridge {
+    session_id: String,
+    journal_dir: Option<PathBuf>,
     workspace: WorkspaceFs,
     context: Arc<Mutex<ContextManager>>,
     jobs: JobSupervisor,
@@ -71,18 +212,25 @@ struct SessionBridge {
     wake_mux: WakeMux,
     mcp: McpManager,
     active_cancel: Arc<RwLock<Option<watch::Receiver<bool>>>>,
+    cell_observer: Arc<Mutex<Option<CellOpCollector>>>,
 }
 
 #[async_trait]
 impl HostBridge for SessionBridge {
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let t0 = Instant::now();
         let cancel_rx = self.active_cancel.read().await.clone();
-        if method.starts_with("fs.") {
+        let res = if method.starts_with("fs.") {
             let ws = self.workspace.clone();
             let m = method.to_string();
-            tokio::task::spawn_blocking(move || ws.dispatch_bridge(&m, &params))
+            let p = params.clone();
+            tokio::task::spawn_blocking(move || ws.dispatch_bridge(&m, &p))
                 .await
                 .map_err(|e| anyhow::anyhow!("fs bridge join error: {e}"))?
+        } else if method == "ctx.save_vars" {
+            save_selected_vars(self.journal_dir.as_deref(), &self.session_id, &params)
+        } else if method == "ctx.saved_vars" {
+            list_saved_vars(self.journal_dir.as_deref(), &self.session_id)
         } else if method.starts_with("ctx.") {
             self.context.lock().await.dispatch_bridge(method, &params)
         } else if matches!(
@@ -107,7 +255,299 @@ impl HostBridge for SessionBridge {
                 .await
         } else {
             bail!("unknown host bridge method '{method}'")
+        };
+
+        if let Some(obs) = build_observed_op(method, &params, &res, t0.elapsed().as_millis() as u64)
+        {
+            if let Some(collector) = self.cell_observer.lock().await.as_mut() {
+                collector.record(obs);
+            }
         }
+        res
+    }
+}
+
+fn build_observed_op(
+    method: &str,
+    params: &Value,
+    res: &Result<Value>,
+    duration_ms: u64,
+) -> Option<ObservedCellOp> {
+    // Only record meaningful observable actions (exclude noisy wait polling internals).
+    let (kind, paths, mut detail) = match method {
+        "fs.read" => (
+            "read",
+            params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default(),
+            None,
+        ),
+        "fs.write" => (
+            "write",
+            params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default(),
+            None,
+        ),
+        "fs.edit" => (
+            "edit",
+            params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default(),
+            None,
+        ),
+        "fs.apply_patch" => {
+            let patch = params.get("patch").and_then(|v| v.as_str()).unwrap_or("");
+            ("apply_patch", extract_patch_paths(patch), None)
+        }
+        "fs.grep" => (
+            "grep",
+            params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default(),
+            params
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .map(|p| truncate_label(p, 64)),
+        ),
+        "fs.glob" => (
+            "glob",
+            params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default(),
+            params
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .map(|p| truncate_label(p, 64)),
+        ),
+        "jobs.run" => (
+            "run",
+            params
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default(),
+            params
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(|c| truncate_label(c, 80)),
+        ),
+        "jobs.spawn" => (
+            "job_spawn",
+            params
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default(),
+            params
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(|c| truncate_label(c, 80)),
+        ),
+        "agents.spawn" => (
+            "agent_spawn",
+            Vec::new(),
+            params
+                .get("task")
+                .and_then(|v| v.as_str())
+                .map(|t| truncate_label(t, 80)),
+        ),
+        "mcp.call" => {
+            let srv = params.get("server").and_then(|v| v.as_str()).unwrap_or("?");
+            let tool = params.get("tool").and_then(|v| v.as_str()).unwrap_or("?");
+            ("mcp_call", Vec::new(), Some(format!("{srv}.{tool}")))
+        }
+        _ => return None,
+    };
+
+    let (ok, error) = match res {
+        Ok(val) => {
+            if method == "jobs.run" {
+                let completed = val.get("completed").and_then(|v| v.as_bool()).unwrap_or(false);
+                let code = val.get("exit_code").and_then(|v| v.as_i64());
+                let running = val.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
+                if completed {
+                    if code == Some(0) {
+                        (true, None)
+                    } else {
+                        let code_str = code
+                            .map(|c| format!("exit code {c}"))
+                            .unwrap_or_else(|| "non-zero exit".to_string());
+                        if let Some(d) = detail.as_mut() {
+                            d.push_str(&format!(" ({code_str})"));
+                        }
+                        (false, Some(code_str))
+                    }
+                } else if running {
+                    if let Some(d) = detail.as_mut() {
+                        d.push_str(" (still running)");
+                    }
+                    (true, None)
+                } else {
+                    (false, Some("killed/timed out".to_string()))
+                }
+            } else {
+                (true, None)
+            }
+        }
+        Err(e) => (false, Some(truncate_label(&format!("{e:#}"), 120))),
+    };
+
+    Some(ObservedCellOp {
+        kind: kind.to_string(),
+        paths,
+        detail,
+        duration_ms,
+        ok,
+        error,
+    })
+}
+
+fn extract_patch_paths(patch: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in patch.lines() {
+        let p = line
+            .strip_prefix("*** Update File: ")
+            .or_else(|| line.strip_prefix("*** Add File: "))
+            .or_else(|| line.strip_prefix("*** Delete File: "))
+            .or_else(|| line.strip_prefix("*** Move to: "));
+        if let Some(raw) = p {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !paths.iter().any(|x| x == trimmed) {
+                paths.push(trimmed.to_string());
+            }
+        }
+    }
+    paths
+}
+
+fn vars_file_path(journal_dir: Option<&Path>, session_id: &str) -> Option<PathBuf> {
+    let dir = journal_dir?;
+    let safe: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if safe.is_empty() {
+        return None;
+    }
+    Some(dir.join(format!("{safe}.vars.json")))
+}
+
+fn save_selected_vars(
+    journal_dir: Option<&Path>,
+    session_id: &str,
+    params: &Value,
+) -> Result<Value> {
+    let Some(path) = vars_file_path(journal_dir, session_id) else {
+        bail!("ctx.save_vars requires persistent session journaling (not disabled via --no-journal)");
+    };
+    let incoming = params
+        .get("vars")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let mut skipped: Vec<String> = params
+        .get("skipped")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Load existing saved vars map so incremental `ctx.save_vars(["idx"])` merges cleanly.
+    let mut merged: serde_json::Map<String, Value> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("vars").and_then(|m| m.as_object()).cloned())
+        .unwrap_or_default();
+
+    let mut saved = Vec::new();
+    for (k, v) in incoming {
+        if merged.len() >= MAX_SAVED_VARS_COUNT && !merged.contains_key(&k) {
+            skipped.push(format!("{k} (max {MAX_SAVED_VARS_COUNT} saved vars reached)"));
+            continue;
+        }
+        let mut candidate = merged.clone();
+        candidate.insert(k.clone(), v.clone());
+        let doc = json!({
+            "version": 1,
+            "updated_at": Utc::now().to_rfc3339(),
+            "vars": candidate,
+        });
+        let encoded = serde_json::to_vec(&doc)?;
+        if encoded.len() > MAX_SAVED_VARS_BYTES {
+            skipped.push(format!("{k} (exceeds {MAX_SAVED_VARS_BYTES}-byte saved vars cap)"));
+            continue;
+        }
+        merged.insert(k.clone(), v);
+        saved.push(k);
+    }
+
+    let final_doc = json!({
+        "version": 1,
+        "updated_at": Utc::now().to_rfc3339(),
+        "vars": merged,
+    });
+    let bytes = serde_json::to_vec(&final_doc)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("vars.tmp");
+    crate::sandbox::write_file_nofollow(&tmp, &bytes)?;
+    std::fs::rename(&tmp, &path)?;
+
+    saved.sort();
+    skipped.sort();
+    Ok(json!({
+        "saved": saved,
+        "skipped": skipped,
+        "total_saved_vars": merged.len(),
+        "bytes": bytes.len(),
+        "max_bytes": MAX_SAVED_VARS_BYTES,
+    }))
+}
+
+fn list_saved_vars(journal_dir: Option<&Path>, session_id: &str) -> Result<Value> {
+    let Some(path) = vars_file_path(journal_dir, session_id) else {
+        return Ok(json!({ "enabled": false, "names": [], "bytes": 0 }));
+    };
+    let Ok(raw) = std::fs::read(&path) else {
+        return Ok(json!({ "enabled": true, "names": [], "bytes": 0 }));
+    };
+    let bytes = raw.len();
+    match serde_json::from_slice::<Value>(&raw) {
+        Ok(val) => {
+            let mut names: Vec<String> = val
+                .get("vars")
+                .and_then(|v| v.as_object())
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            names.sort();
+            Ok(json!({
+                "enabled": true,
+                "names": names,
+                "bytes": bytes,
+                "updated_at": val.get("updated_at"),
+            }))
+        }
+        Err(_) => Ok(json!({
+            "enabled": true,
+            "names": [],
+            "bytes": bytes,
+            "corrupt": true,
+        })),
     }
 }
 
@@ -135,6 +575,7 @@ pub struct AgentSession {
     instructions: String,
     steer: SteerQueue,
     active_cancel: Arc<RwLock<Option<watch::Receiver<bool>>>>,
+    cell_observer: Arc<Mutex<Option<CellOpCollector>>>,
 }
 
 impl AgentSession {
@@ -153,8 +594,18 @@ impl AgentSession {
         mcp: McpManager,
         depth: usize,
     ) -> Result<Self> {
+        Self::create_with_shared_steer(config, model, mcp, depth, SteerQueue::new()).await
+    }
+
+    pub async fn create_with_shared_steer(
+        config: SeffleConfig,
+        model: Arc<dyn ModelClient>,
+        mcp: McpManager,
+        depth: usize,
+        steer: SteerQueue,
+    ) -> Result<Self> {
         let id = format!("sess_{}", uuid::Uuid::new_v4().simple());
-        Self::build_internal(id, config, model, mcp, depth, None, None).await
+        Self::build_internal(id, config, model, mcp, depth, None, None, steer).await
     }
 
     pub async fn create_forked(
@@ -164,8 +615,19 @@ impl AgentSession {
         depth: usize,
         fork: ForkedPrefix,
     ) -> Result<Self> {
+        Self::create_forked_with_steer(config, model, mcp, depth, fork, SteerQueue::new()).await
+    }
+
+    pub async fn create_forked_with_steer(
+        config: SeffleConfig,
+        model: Arc<dyn ModelClient>,
+        mcp: McpManager,
+        depth: usize,
+        fork: ForkedPrefix,
+        steer: SteerQueue,
+    ) -> Result<Self> {
         let id = format!("sess_{}", uuid::Uuid::new_v4().simple());
-        Self::build_internal(id, config, model, mcp, depth, None, Some(fork)).await
+        Self::build_internal(id, config, model, mcp, depth, None, Some(fork), steer).await
     }
 
     pub async fn restore_from_snapshot(
@@ -175,9 +637,11 @@ impl AgentSession {
         mcp: McpManager,
         snapshot: ContextSnapshot,
     ) -> Result<Self> {
-        Self::build_internal(id, config, model, mcp, 0, Some(snapshot), None).await
+        Self::build_internal(id, config, model, mcp, 0, Some(snapshot), None, SteerQueue::new())
+            .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn build_internal(
         id: String,
         mut config: SeffleConfig,
@@ -186,6 +650,7 @@ impl AgentSession {
         depth: usize,
         snapshot: Option<ContextSnapshot>,
         fork: Option<ForkedPrefix>,
+        steer: SteerQueue,
     ) -> Result<Self> {
         // Normalize `cwd` to a canonical absolute path once so relative `--cwd .` never breaks
         // WorkspaceBoundaryPolicy, Landlock/Seatbelt, git-root discovery, or journal replay.
@@ -217,7 +682,7 @@ impl AgentSession {
         );
         let jobs = JobSupervisor::with_workspace(workspace.clone())
             .with_sandbox(config.sandbox_mode);
-        let repl = spawn_repl_with_sandbox(
+        let mut repl = spawn_repl_with_sandbox(
             config.repl_mode,
             &config.cwd,
             config.trust_repo_env,
@@ -259,13 +724,54 @@ impl AgentSession {
                 .last()
                 .is_some_and(|b| b.label == "session_restored");
             ctx_mgr.restore_snapshot(snap);
+
+            // Opt-in recovery of explicitly saved JSON REPL vars (never fails transcript restore!).
+            let vars_note = if let Some(vpath) =
+                vars_file_path(config.journal_dir.as_deref(), &id).filter(|p| p.is_file())
+            {
+                match std::fs::read(&vpath)
+                    .ok()
+                    .filter(|b| b.len() <= MAX_SAVED_VARS_BYTES)
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .and_then(|v| v.get("vars").and_then(|m| m.as_object()).cloned())
+                {
+                    Some(map) if !map.is_empty() => match repl.restore_vars(&map).await {
+                        Ok(rep) => {
+                            let mut parts = Vec::new();
+                            if !rep.restored.is_empty() {
+                                parts.push(format!(
+                                    "restored saved JSON vars: [{}]",
+                                    rep.restored.join(", ")
+                                ));
+                            }
+                            if !rep.skipped.is_empty() {
+                                parts.push(format!("skipped: [{}]", rep.skipped.join(", ")));
+                            }
+                            if parts.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" Opt-in REPL state: {}.", parts.join("; "))
+                            }
+                        }
+                        Err(e) => format!(
+                            " Opt-in saved REPL vars skipped (restore failed: {}).",
+                            truncate_label(&format!("{e:#}"), 80)
+                        ),
+                    },
+                    Some(_) => String::new(),
+                    None => " Saved REPL vars file was corrupt or oversized and was skipped; transcript recovery is intact.".to_string(),
+                }
+            } else {
+                String::new()
+            };
+
             if had_history && !already_marked {
                 ctx_mgr.push_block(
                     BlockKind::Handoff,
                     "session_restored",
-                    vec![ContextItem::developer_text(
-                        "[seffle:session_restored] Conversation history was restored from the session journal; the REPL process restarted cleanly so prior in-memory variables and `out[n]` were cleared.",
-                    )],
+                    vec![ContextItem::developer_text(format!(
+                        "[seffle:session_restored] Conversation history was restored from the session journal; the REPL process restarted cleanly so prior in-memory variables and `out[n]` were cleared.{vars_note}"
+                    ))],
                 );
             }
         }
@@ -275,6 +781,7 @@ impl AgentSession {
         let instructions = inherited_instructions
             .unwrap_or_else(|| build_instructions(&config, &workspace, &mcp_names));
         let subagents = SubagentSupervisor::new(
+            id.clone(),
             config.clone(),
             model.clone(),
             mcp.clone(),
@@ -284,7 +791,6 @@ impl AgentSession {
             instructions.clone(),
             depth,
         );
-        let steer = SteerQueue::new();
         let wake_mux = WakeMux::new(jobs.clone(), subagents.clone(), steer.clone());
 
         Ok(Self {
@@ -302,11 +808,16 @@ impl AgentSession {
             instructions,
             steer,
             active_cancel: Arc::new(RwLock::new(None)),
+            cell_observer: Arc::new(Mutex::new(None)),
         })
     }
 
     pub fn steer_queue(&self) -> SteerQueue {
         self.steer.clone()
+    }
+
+    pub fn subagents_handle(&self) -> SubagentSupervisor {
+        self.subagents.clone()
     }
 
     pub async fn context_stats(&self) -> ContextStats {
@@ -359,6 +870,8 @@ impl AgentSession {
 
     fn make_bridge(&self) -> Arc<dyn HostBridge> {
         Arc::new(SessionBridge {
+            session_id: self.id.clone(),
+            journal_dir: self.config.journal_dir.clone(),
             workspace: self.workspace.clone(),
             context: self.context.clone(),
             jobs: self.jobs.clone(),
@@ -366,6 +879,7 @@ impl AgentSession {
             wake_mux: self.wake_mux.clone(),
             mcp: self.mcp.clone(),
             active_cancel: self.active_cancel.clone(),
+            cell_observer: self.cell_observer.clone(),
         })
     }
 
@@ -413,6 +927,7 @@ impl AgentSession {
     ) -> Result<TurnSummary> {
         let started = Instant::now();
         *self.active_cancel.write().await = cancel_rx.clone();
+        self.subagents.set_event_tx(event_tx.clone()).await;
         self.push_initial_prompt(prompt, images).await;
         let bridge = self.make_bridge();
 
@@ -420,6 +935,9 @@ impl AgentSession {
         let mut repl_calls = 0usize;
         let mut rewinds = 0usize;
         let mut turn_usage = TokenUsage::default();
+        let mut compaction_events: Vec<CompactionEvent> = Vec::new();
+        let mut pending_next_req_compactions: Vec<usize> = Vec::new();
+        let mut truncation_stats = OutputTruncationStats::default();
         let mut final_text = String::new();
         let mut stop_reason = StopReason::MaxSteps;
         let mut turn_state: Option<String> = None;
@@ -432,12 +950,14 @@ impl AgentSession {
                 }
                 // Run hard-budget compaction BEFORE draining fresh steering so live user
                 // redirects are never collapsed before the model sees them!
-                if self
-                    .maybe_hard_compact(&mut turn_usage, &event_tx, &mut cancel_rx)
+                if let Some(ev) = self
+                    .maybe_hard_compact(step, &mut turn_usage, &event_tx, &mut cancel_rx)
                     .await
                 {
                     rewinds += 1;
                     turn_state = None;
+                    pending_next_req_compactions.push(compaction_events.len());
+                    compaction_events.push(ev);
                 }
                 if self.drain_steering(&event_tx).await > 0 {
                     turn_state = None;
@@ -451,11 +971,25 @@ impl AgentSession {
                 let Some(model_out) = (match model_res {
                     Ok(opt) => opt,
                     Err(e) if is_context_overflow_error(&e) => {
+                        let ov_start = Instant::now();
                         let manifest = self.repl.memory_manifest(&[]).await.unwrap_or_default();
                         let compacted = self.context.lock().await.force_overflow_compact(&manifest);
                         if let Some(report) = compacted {
                             rewinds += 1;
                             turn_state = None;
+                            pending_next_req_compactions.push(compaction_events.len());
+                            compaction_events.push(CompactionEvent {
+                                kind: CompactionKind::OverflowRecovery,
+                                step,
+                                target_label: report.target_label.clone(),
+                                collapsed_blocks: report.collapsed_blocks,
+                                estimated_tokens_freed: report.net_tokens_freed,
+                                handoff_usage: None,
+                                handoff_latency_ms: ov_start.elapsed().as_millis() as u64,
+                                next_request_input_tokens: None,
+                                next_request_cached_input_tokens: None,
+                                next_request_uncached_input_tokens: None,
+                            });
                             if let Some(tx) = &event_tx {
                                 let _ = tx.send(AgentEvent::ContextRewound { report });
                             }
@@ -475,6 +1009,17 @@ impl AgentSession {
                 turn_usage.add_assign(&model_out.usage);
                 self.context.lock().await.record_usage(&model_out.usage);
 
+                // Backfill observed next-request cache/input stats for any compaction that preceded this call.
+                for idx in pending_next_req_compactions.drain(..) {
+                    if let Some(ev) = compaction_events.get_mut(idx) {
+                        ev.next_request_input_tokens = Some(model_out.usage.input_tokens);
+                        ev.next_request_cached_input_tokens =
+                            Some(model_out.usage.cached_input_tokens);
+                        ev.next_request_uncached_input_tokens =
+                            Some(model_out.usage.uncached_input_tokens());
+                    }
+                }
+
                 if model_out.tool_calls.is_empty() {
                     final_text = model_out.assistant_text.clone();
                     if !model_out.output_items.is_empty() {
@@ -489,6 +1034,8 @@ impl AgentSession {
                         "kind": "final", "llm_ms": llm_ms, "usage": model_out.usage,
                         "uncached_input": model_out.usage.uncached_input_tokens(),
                         "assistant_chars": final_text.len(),
+                        "compaction_events": &compaction_events,
+                        "truncation_stats": &truncation_stats,
                     }))
                     .await;
                     if self.drain_steering(&event_tx).await > 0 {
@@ -500,7 +1047,14 @@ impl AgentSession {
                 }
 
                 let Some((tool_outputs, step_logs, any_failed)) = self
-                    .execute_tool_calls(step, &model_out, &bridge, &event_tx, &mut cancel_rx)
+                    .execute_tool_calls(
+                        step,
+                        &model_out,
+                        &bridge,
+                        &event_tx,
+                        &mut cancel_rx,
+                        &mut truncation_stats,
+                    )
                     .await
                 else {
                     let _ = self.repl.reset().await;
@@ -533,7 +1087,7 @@ impl AgentSession {
                 repl_calls += model_out.tool_calls.len();
                 self.rollup_subagent_usage(&mut turn_usage).await;
 
-                let rewound_report = self
+                let (rewound_report, rewound_ev) = self
                     .commit_turn_or_rewind(
                         step,
                         model_out.output_items,
@@ -542,9 +1096,11 @@ impl AgentSession {
                         &event_tx,
                     )
                     .await?;
-                if rewound_report.is_some() {
+                if let Some(ev) = rewound_ev {
                     rewinds += 1;
                     turn_state = None;
+                    pending_next_req_compactions.push(compaction_events.len());
+                    compaction_events.push(ev);
                 }
 
                 self.log_trajectory(json!({
@@ -552,6 +1108,7 @@ impl AgentSession {
                     "kind": "tool_step", "llm_ms": llm_ms, "usage": model_out.usage,
                     "uncached_input": model_out.usage.uncached_input_tokens(),
                     "repl_calls": step_logs, "rewind": rewound_report,
+                    "truncation_stats": &truncation_stats,
                 }))
                 .await;
 
@@ -600,6 +1157,7 @@ impl AgentSession {
             self.subagents.cancel_all().await;
         }
         self.rollup_subagent_usage(&mut turn_usage).await;
+        self.subagents.set_event_tx(None).await;
         *self.active_cancel.write().await = None;
         loop_res?;
 
@@ -613,6 +1171,8 @@ impl AgentSession {
             duration_ms: started.elapsed().as_millis() as u64,
             turn_usage,
             cumulative_usage: self.context.lock().await.cumulative_usage().clone(),
+            compaction_events,
+            truncation_stats,
         };
         if let Some(tx) = &event_tx {
             let _ = tx.send(AgentEvent::TurnCompleted {
@@ -682,30 +1242,32 @@ impl AgentSession {
 
     async fn maybe_hard_compact(
         &mut self,
+        step: usize,
         turn_usage: &mut TokenUsage,
         event_tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
         cancel_rx: &mut Option<watch::Receiver<bool>>,
-    ) -> bool {
+    ) -> Option<CompactionEvent> {
         let should_compact = {
             let ctx = self.context.lock().await;
             let stats = ctx.stats();
             stats.hard_compact_required && stats.block_count > 2 && ctx.has_collapsible_history()
         };
         if !should_compact {
-            return false;
+            return None;
         }
+        let started = Instant::now();
         let manifest = self.repl.memory_manifest(&[]).await.unwrap_or_default();
 
         // Spend ONE cache-warm, tool-free model turn to write a lossless handoff summary
         // (decisions, modified files, constraints, next steps) instead of losing state to
         // mechanical block labels! Falls back cleanly if the model call fails or returns empty.
-        let model_summary = self
+        let (model_summary, handoff_usage) = self
             .generate_compaction_handoff(&manifest, turn_usage, cancel_rx)
             .await;
 
         // Never destructively compact history if the user cancelled during handoff generation!
         if is_cancelled(cancel_rx) {
-            return false;
+            return None;
         }
 
         let report = match model_summary {
@@ -717,12 +1279,24 @@ impl AgentSession {
             None => self.context.lock().await.maybe_hard_compact(&manifest),
         };
         if let Some(report) = report {
+            let ev = CompactionEvent {
+                kind: CompactionKind::AutoHardCompact,
+                step,
+                target_label: report.target_label.clone(),
+                collapsed_blocks: report.collapsed_blocks,
+                estimated_tokens_freed: report.net_tokens_freed,
+                handoff_usage,
+                handoff_latency_ms: started.elapsed().as_millis() as u64,
+                next_request_input_tokens: None,
+                next_request_cached_input_tokens: None,
+                next_request_uncached_input_tokens: None,
+            };
             if let Some(tx) = event_tx {
                 let _ = tx.send(AgentEvent::ContextRewound { report });
             }
-            return true;
+            return Some(ev);
         }
-        false
+        None
     }
 
     async fn generate_compaction_handoff(
@@ -730,7 +1304,7 @@ impl AgentSession {
         repl_manifest: &str,
         turn_usage: &mut TokenUsage,
         cancel_rx: &mut Option<watch::Receiver<bool>>,
-    ) -> Option<String> {
+    ) -> (Option<String>, Option<TokenUsage>) {
         let (mut input_items, cache_breakpoint_indices) =
             self.context.lock().await.to_items_with_breakpoints();
         input_items.push(ContextItem::developer_text(format!(
@@ -758,9 +1332,10 @@ impl AgentSession {
                 turn_usage.add_assign(&out.usage);
                 self.context.lock().await.record_extra_usage(&out.usage);
                 let trimmed = out.assistant_text.trim().to_string();
-                (!trimmed.is_empty()).then_some(trimmed)
+                let summary = (!trimmed.is_empty()).then_some(trimmed);
+                (summary, Some(out.usage))
             }
-            _ => None,
+            _ => (None, None),
         }
     }
 
@@ -827,6 +1402,7 @@ impl AgentSession {
         bridge: &Arc<dyn HostBridge>,
         event_tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
         cancel_rx: &mut Option<watch::Receiver<bool>>,
+        truncation_stats: &mut OutputTruncationStats,
     ) -> Option<(Vec<ContextItem>, Vec<Value>, bool)> {
         let mut outputs = Vec::new();
         let mut logs = Vec::new();
@@ -855,6 +1431,14 @@ impl AgentSession {
                 });
             }
 
+            // Install a fresh per-cell observer so ACP/daemon clients get structured progress for
+            // every host-observed operation inside this batched REPL cell!
+            *self.cell_observer.lock().await = Some(CellOpCollector::new(
+                call.call_id.clone(),
+                step,
+                event_tx.clone(),
+            ));
+
             let timeout_ms = call
                 .timeout_ms
                 .unwrap_or(self.config.default_eval_timeout_ms);
@@ -878,8 +1462,19 @@ impl AgentSession {
                         state_lost: true,
                     }
                 }
-                None => return None,
+                None => {
+                    *self.cell_observer.lock().await = None;
+                    return None;
+                }
             };
+
+            let ops_summary = self
+                .cell_observer
+                .lock()
+                .await
+                .take()
+                .map(|c| c.summary)
+                .unwrap_or_default();
 
             if eval_res.error.is_some() || eval_res.timed_out || eval_res.state_lost {
                 any_failed = true;
@@ -889,21 +1484,29 @@ impl AgentSession {
                     call_id: call.call_id.clone(),
                     step,
                     output: eval_res.clone(),
+                    ops: ops_summary.clone(),
                 });
             }
 
             let warn = self.context.lock().await.budget_warning();
-            let formatted = eval_res.format_for_model(
+            let (formatted, fmt_metrics) = eval_res.format_for_model_with_metrics(
                 self.config.repl_mode,
                 self.config.max_output_chars,
                 warn.as_deref(),
             );
+            truncation_stats.record(&fmt_metrics);
             logs.push(json!({
                 "call_id": call.call_id, "cell_index": eval_res.cell_index,
                 "code_chars": call.code.len(), "code": call.code,
-                "output_chars": formatted.len(), "duration_ms": eval_res.duration_ms,
+                "output_chars": formatted.len(),
+                "raw_output_bytes": fmt_metrics.raw_bytes,
+                "sent_output_bytes": fmt_metrics.sent_bytes,
+                "truncated_bytes": fmt_metrics.truncated_bytes,
+                "was_truncated": fmt_metrics.was_truncated,
+                "duration_ms": eval_res.duration_ms,
                 "timed_out": eval_res.timed_out, "state_lost": eval_res.state_lost,
                 "has_error": eval_res.error.is_some(),
+                "ops_count": ops_summary.total_ops,
             }));
             outputs.push(ContextItem::tool_result(
                 &call.call_id,
@@ -921,7 +1524,7 @@ impl AgentSession {
         mut tool_outputs: Vec<ContextItem>,
         any_failed: bool,
         event_tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
-    ) -> Result<Option<RewindReport>> {
+    ) -> Result<(Option<RewindReport>, Option<CompactionEvent>)> {
         if any_failed {
             let discarded_ctx = self.context.lock().await.take_pending_op().is_some();
             let discarded_yield = self.wake_mux.take_pending_yield().await.is_some();
@@ -943,6 +1546,11 @@ impl AgentSession {
         }
         let pending_op = self.context.lock().await.take_pending_op();
         if let Some(op) = pending_op {
+            let started = Instant::now();
+            let comp_kind = match op.target {
+                RewindTarget::CompactAll => CompactionKind::ExplicitCompact,
+                _ => CompactionKind::ExplicitRewind,
+            };
             let mut manifest = self
                 .repl
                 .memory_manifest(&op.keep_vars)
@@ -954,12 +1562,24 @@ impl AgentSession {
                 manifest.push_str(&active_jobs.join(", "));
             }
             let report = self.context.lock().await.apply_rewind(op, &manifest)?;
+            let ev = CompactionEvent {
+                kind: comp_kind,
+                step,
+                target_label: report.target_label.clone(),
+                collapsed_blocks: report.collapsed_blocks,
+                estimated_tokens_freed: report.net_tokens_freed,
+                handoff_usage: None,
+                handoff_latency_ms: started.elapsed().as_millis() as u64,
+                next_request_input_tokens: None,
+                next_request_cached_input_tokens: None,
+                next_request_uncached_input_tokens: None,
+            };
             if let Some(tx) = event_tx {
                 let _ = tx.send(AgentEvent::ContextRewound {
                     report: report.clone(),
                 });
             }
-            Ok(Some(report))
+            Ok((Some(report), Some(ev)))
         } else {
             model_items.extend(tool_outputs);
             self.context.lock().await.push_block(
@@ -967,7 +1587,7 @@ impl AgentSession {
                 format!("repl_step_{step}"),
                 model_items,
             );
-            Ok(None)
+            Ok((None, None))
         }
     }
 

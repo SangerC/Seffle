@@ -1,8 +1,9 @@
-use crate::agent::{AgentSession, ForkedPrefix, StopReason};
+use crate::agent::{AgentEvent, AgentSession, ForkedPrefix, StopReason};
 use crate::config::{ReplMode, SeffleConfig, model_context_limit};
 use crate::context::ContextManager;
 use crate::llm::{ModelClient, TokenUsage};
 use crate::mcp::McpManager;
+use crate::wait::SteerQueue;
 use crate::workspace::{PolicyAction, WorkspaceFs};
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
@@ -11,8 +12,34 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentEventKind {
+    Started,
+    Steered,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentControlOutcome {
+    Applied,
+    AlreadyFinished,
+    NotFound,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentControlResult {
+    pub outcome: SubagentControlOutcome,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SubagentSnapshot>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,6 +53,8 @@ pub enum SubagentStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentSnapshot {
     pub id: String,
+    #[serde(default)]
+    pub parent_session_id: String,
     pub task: String,
     pub cwd: String,
     pub model: String,
@@ -56,6 +85,7 @@ pub struct SubagentYieldSpec {
 struct SubagentEntry {
     snap: SubagentSnapshot,
     cancel_tx: Option<watch::Sender<bool>>,
+    steer: SteerQueue,
     usage_rolled_up: bool,
 }
 
@@ -67,9 +97,11 @@ impl SubagentEntry {
 
 /// Sub-Agents-as-Code supervisor: lets a parent REPL spawn clean-context child `AgentSession`s
 /// in parallel, wait on them reactively (`wait` / `yield_until`), and synthesize their results
-/// in Python/JS/Bash code.
+/// in Python/JS/Bash code. Also exposes owner-scoped lifecycle events, targeted steering, and
+/// targeted cancellation for daemon/ACP clients.
 #[derive(Clone)]
 pub struct SubagentSupervisor {
+    parent_session_id: String,
     base_config: Arc<RwLock<SeffleConfig>>,
     model: Arc<dyn ModelClient>,
     mcp: McpManager,
@@ -80,12 +112,14 @@ pub struct SubagentSupervisor {
     depth: usize,
     entries: Arc<RwLock<HashMap<String, Arc<Mutex<SubagentEntry>>>>>,
     state_tx: Arc<watch::Sender<u64>>,
+    parent_event_tx: Arc<RwLock<Option<mpsc::UnboundedSender<AgentEvent>>>>,
     counter: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl SubagentSupervisor {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        parent_session_id: String,
         base_config: SeffleConfig,
         model: Arc<dyn ModelClient>,
         mcp: McpManager,
@@ -97,6 +131,7 @@ impl SubagentSupervisor {
     ) -> Self {
         let (state_tx, _) = watch::channel(0u64);
         Self {
+            parent_session_id,
             base_config: Arc::new(RwLock::new(base_config)),
             model,
             mcp,
@@ -107,7 +142,22 @@ impl SubagentSupervisor {
             depth,
             entries: Arc::new(RwLock::new(HashMap::new())),
             state_tx: Arc::new(state_tx),
+            parent_event_tx: Arc::new(RwLock::new(None)),
             counter: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+        }
+    }
+
+    pub async fn set_event_tx(&self, tx: Option<mpsc::UnboundedSender<AgentEvent>>) {
+        *self.parent_event_tx.write().await = tx;
+    }
+
+    async fn emit_event(&self, kind: SubagentEventKind, snapshot: SubagentSnapshot) {
+        if let Some(tx) = self.parent_event_tx.read().await.as_ref() {
+            let _ = tx.send(AgentEvent::SubagentEvent {
+                parent_session_id: self.parent_session_id.clone(),
+                kind,
+                snapshot,
+            });
         }
     }
 
@@ -193,8 +243,10 @@ impl SubagentSupervisor {
         };
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let child_steer = SteerQueue::new();
         let snap = SubagentSnapshot {
             id: id.clone(),
+            parent_session_id: self.parent_session_id.clone(),
             task: task.clone(),
             cwd: child_cfg.cwd.display().to_string(),
             model: child_cfg.model.clone(),
@@ -210,20 +262,43 @@ impl SubagentSupervisor {
         let entry = Arc::new(Mutex::new(SubagentEntry {
             snap: snap.clone(),
             cancel_tx: Some(cancel_tx),
+            steer: child_steer.clone(),
             usage_rolled_up: false,
         }));
         self.entries.write().await.insert(id.clone(), entry.clone());
+        self.emit_event(SubagentEventKind::Started, snap.clone()).await;
 
         let model = self.model.clone();
         let mcp = self.mcp.clone();
         let state_tx = self.state_tx.clone();
+        let parent_event_tx = self.parent_event_tx.clone();
+        let parent_sid = self.parent_session_id.clone();
         let child_depth = self.depth + 1;
 
         tokio::spawn(async move {
             let run_res = async {
                 let mut sess = match fork {
-                    Some(f) => AgentSession::create_forked(child_cfg, model, mcp, child_depth, f).await?,
-                    None => AgentSession::create_with_shared(child_cfg, model, mcp, child_depth).await?,
+                    Some(f) => {
+                        AgentSession::create_forked_with_steer(
+                            child_cfg,
+                            model,
+                            mcp,
+                            child_depth,
+                            f,
+                            child_steer,
+                        )
+                        .await?
+                    }
+                    None => {
+                        AgentSession::create_with_shared_steer(
+                            child_cfg,
+                            model,
+                            mcp,
+                            child_depth,
+                            child_steer,
+                        )
+                        .await?
+                    }
                 };
                 let summary = sess
                     .run_prompt_cancellable(&task, None, Some(cancel_rx))
@@ -233,30 +308,41 @@ impl SubagentSupervisor {
             }
             .await;
 
-            {
+            let (ev_kind, final_snap) = {
                 let mut guard = entry.lock().await;
                 guard.snap.finished_at = Some(Utc::now());
                 guard.cancel_tx = None;
-                match run_res {
+                let kind = match run_res {
                     Ok(summary) => {
                         guard.snap.assistant_text = summary.assistant_text;
                         guard.snap.steps = summary.steps;
                         guard.snap.repl_calls = summary.repl_calls;
                         guard.snap.usage = summary.turn_usage;
-                        guard.snap.status = if summary.stop_reason == StopReason::Cancelled {
-                            SubagentStatus::Cancelled
+                        if summary.stop_reason == StopReason::Cancelled {
+                            guard.snap.status = SubagentStatus::Cancelled;
+                            SubagentEventKind::Cancelled
                         } else {
-                            SubagentStatus::Completed {
+                            guard.snap.status = SubagentStatus::Completed {
                                 stop_reason: summary.stop_reason,
-                            }
-                        };
+                            };
+                            SubagentEventKind::Completed
+                        }
                     }
                     Err(e) => {
                         guard.snap.status = SubagentStatus::Failed {
                             error: format!("{e:#}"),
                         };
+                        SubagentEventKind::Failed
                     }
-                }
+                };
+                (kind, guard.snap.clone())
+            };
+            if let Some(tx) = parent_event_tx.read().await.as_ref() {
+                let _ = tx.send(AgentEvent::SubagentEvent {
+                    parent_session_id: parent_sid,
+                    kind: ev_kind,
+                    snapshot: final_snap,
+                });
             }
             let next = *state_tx.borrow() + 1;
             // Use `send_replace` so state transitions are never dropped when 0 receivers exist!
@@ -311,6 +397,71 @@ impl SubagentSupervisor {
             }
         }
         out
+    }
+
+    pub async fn cancel_child(&self, id: &str) -> SubagentControlResult {
+        let Some(entry) = self.entries.read().await.get(id).cloned() else {
+            return SubagentControlResult {
+                outcome: SubagentControlOutcome::NotFound,
+                message: format!("unknown subagent '{id}' in session '{}'", self.parent_session_id),
+                snapshot: None,
+            };
+        };
+        let already_done = {
+            let guard = entry.lock().await;
+            if guard.is_done() {
+                Some(guard.snap.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(snap) = already_done {
+            return SubagentControlResult {
+                outcome: SubagentControlOutcome::AlreadyFinished,
+                message: format!("subagent '{id}' has already finished"),
+                snapshot: Some(snap),
+            };
+        }
+        match self.cancel(id).await {
+            Ok(snap) => SubagentControlResult {
+                outcome: SubagentControlOutcome::Applied,
+                message: format!("cancelled subagent '{id}'"),
+                snapshot: Some(snap),
+            },
+            Err(e) => SubagentControlResult {
+                outcome: SubagentControlOutcome::NotFound,
+                message: format!("{e:#}"),
+                snapshot: None,
+            },
+        }
+    }
+
+    pub async fn steer_child(&self, id: &str, text: String) -> SubagentControlResult {
+        let Some(entry) = self.entries.read().await.get(id).cloned() else {
+            return SubagentControlResult {
+                outcome: SubagentControlOutcome::NotFound,
+                message: format!("unknown subagent '{id}' in session '{}'", self.parent_session_id),
+                snapshot: None,
+            };
+        };
+        let (steer_queue, snap, done) = {
+            let guard = entry.lock().await;
+            (guard.steer.clone(), guard.snap.clone(), guard.is_done())
+        };
+        if done {
+            return SubagentControlResult {
+                outcome: SubagentControlOutcome::AlreadyFinished,
+                message: format!("subagent '{id}' has already finished"),
+                snapshot: Some(snap),
+            };
+        }
+        steer_queue.push(text).await;
+        self.emit_event(SubagentEventKind::Steered, snap.clone()).await;
+        SubagentControlResult {
+            outcome: SubagentControlOutcome::Applied,
+            message: format!("queued steering for subagent '{id}'"),
+            snapshot: Some(snap),
+        }
     }
 
     pub async fn cancel(&self, id: &str) -> Result<SubagentSnapshot> {

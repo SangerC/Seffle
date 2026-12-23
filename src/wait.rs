@@ -547,6 +547,7 @@ mod tests {
             crate::context::ContextManager::new(100_000, 0.75, 0.90),
         ));
         let subagents = SubagentSupervisor::new(
+            "sess_test".to_string(),
             SeffleConfig::default(),
             Arc::new(DummyModel),
             McpManager::default(),

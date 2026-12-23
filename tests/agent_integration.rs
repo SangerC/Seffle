@@ -684,3 +684,406 @@ async fn step_cap_produces_tool_free_summary_and_rolls_up_subagent_usage() {
         summary.cumulative_usage
     );
 }
+
+#[tokio::test]
+async fn acp_batched_cell_reports_observed_edit_before_failing_check_and_bounds_loops() {
+    use seffle::server::acp::agent_event_to_acp_update;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("app.py"), "VALUE = 1\n").unwrap();
+
+    let model = Arc::new(ScriptedModel::new(vec![
+        ScriptedModel::repl_turn(
+            "cell_batch",
+            "edit('app.py', 'VALUE = 1', 'VALUE = 2')\nr = run('exit 7')\nprint('rc=', r.code)",
+        ),
+        ScriptedModel::repl_turn(
+            "cell_loop",
+            "for _ in range(40):\n    read('app.py')\nprint('done_loop')",
+        ),
+        ScriptedModel::final_turn("Checked both cells."),
+    ]));
+
+    let mut cfg = SeffleConfig::default();
+    cfg.cwd = dir.path().to_path_buf();
+    cfg.repl_mode = ReplMode::Python;
+    cfg.journal_dir = None;
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let mut session = AgentSession::create(cfg, model).await.unwrap();
+    let summary = session
+        .run_prompt("Edit then check", Some(ev_tx))
+        .await
+        .unwrap();
+    session.shutdown().await;
+    assert_eq!(summary.assistant_text, "Checked both cells.");
+
+    let saw = AtomicBool::new(false);
+    let mut updates = Vec::new();
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let Some(u) = agent_event_to_acp_update(ev, ReplMode::Python, &saw) {
+            updates.push(u);
+        }
+    }
+
+    // Find the final `tool_call_update` for `cell_batch`
+    let batch_done = updates
+        .iter()
+        .find(|u| {
+            u["sessionUpdate"] == "tool_call_update"
+                && u["toolCallId"] == "cell_batch"
+                && u["status"] == "completed"
+        })
+        .expect("missing cell_batch completion update");
+    let ops = batch_done["_meta"]["seffle"]["operations"]["operations"]
+        .as_array()
+        .expect("expected structured operations array");
+    assert_eq!(ops.len(), 2, "expected edit + run ops: {ops:?}");
+    assert_eq!(ops[0]["kind"], "edit");
+    assert_eq!(ops[0]["ok"], true);
+    assert_eq!(ops[0]["paths"][0], "app.py");
+    assert_eq!(ops[1]["kind"], "run");
+    assert_eq!(ops[1]["ok"], false);
+    assert!(
+        ops[1]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("exit code 7"),
+        "expected exit code 7 error: {:?}",
+        ops[1]
+    );
+
+    // Verify 40-read loop is bounded to 24 detailed ops with accurate grouped count!
+    let loop_done = updates
+        .iter()
+        .find(|u| {
+            u["sessionUpdate"] == "tool_call_update"
+                && u["toolCallId"] == "cell_loop"
+                && u["status"] == "completed"
+        })
+        .expect("missing cell_loop completion update");
+    let loop_summary = &loop_done["_meta"]["seffle"]["operations"];
+    assert_eq!(loop_summary["total_ops"], 40);
+    assert_eq!(loop_summary["operations"].as_array().unwrap().len(), 24);
+    assert_eq!(loop_summary["truncated_ops"], 16);
+    assert_eq!(loop_summary["counts_by_kind"]["read"], 40);
+}
+
+#[tokio::test]
+async fn compaction_and_output_truncation_telemetry_reconciles_usage() {
+    use seffle::agent::CompactionKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let traj_path = dir.path().join("traj.jsonl");
+
+    // Run 1: Long output (forces truncation) + explicit checkpoint + explicit rewind + next request
+    let mut t1 = ScriptedModel::repl_turn("t1", "ctx.checkpoint('base')\nprint('X' * 5000)");
+    t1.usage = TokenUsage {
+        input_tokens: 1000,
+        cached_input_tokens: 600,
+        output_tokens: 50,
+        reasoning_tokens: 0,
+        total_tokens: 1050,
+    };
+    let mut t2 = ScriptedModel::repl_turn("t2", "ctx.rewind('base', 'Collapsed noisy output')");
+    t2.usage = TokenUsage {
+        input_tokens: 1800,
+        cached_input_tokens: 900,
+        output_tokens: 60,
+        reasoning_tokens: 0,
+        total_tokens: 1860,
+    };
+    let mut t3 = ScriptedModel::final_turn("Done after rewind");
+    t3.usage = TokenUsage {
+        input_tokens: 1100,
+        cached_input_tokens: 800,
+        output_tokens: 40,
+        reasoning_tokens: 0,
+        total_tokens: 1140,
+    };
+
+    let mut cfg = SeffleConfig::default();
+    cfg.cwd = dir.path().to_path_buf();
+    cfg.repl_mode = ReplMode::Python;
+    cfg.max_output_chars = 600;
+    cfg.journal_dir = None;
+    cfg.trajectory_path = Some(traj_path.clone());
+
+    let mut session = AgentSession::create(cfg.clone(), Arc::new(ScriptedModel::new(vec![t1, t2, t3])))
+        .await
+        .unwrap();
+    let s1 = session.run_prompt("Noisy task", None).await.unwrap();
+    session.shutdown().await;
+
+    // Truncation stats accurately measure raw vs sent bytes!
+    assert_eq!(s1.truncation_stats.repl_cells_total, 2);
+    assert_eq!(s1.truncation_stats.truncated_cells, 1);
+    assert!(s1.truncation_stats.raw_output_bytes >= 5000);
+    assert!(s1.truncation_stats.sent_output_bytes < s1.truncation_stats.raw_output_bytes);
+    assert!(s1.truncation_stats.truncated_bytes > 4000);
+
+    // Compaction event recorded with backfilled next-request cache metrics!
+    assert_eq!(s1.compaction_events.len(), 1);
+    let ev = &s1.compaction_events[0];
+    assert_eq!(ev.kind, CompactionKind::ExplicitRewind);
+    assert_eq!(ev.next_request_input_tokens, Some(1100));
+    assert_eq!(ev.next_request_cached_input_tokens, Some(800));
+    assert_eq!(ev.next_request_uncached_input_tokens, Some(300));
+
+    // Turn usage reconciles exactly (1000+1800+1100 = 3900 input, 50+60+40 = 150 output)
+    assert_eq!(s1.turn_usage.input_tokens, 3900);
+    assert_eq!(s1.turn_usage.output_tokens, 150);
+
+    // Trajectory JSONL includes both compaction_events and truncation_stats
+    let traj_raw = std::fs::read_to_string(&traj_path).unwrap();
+    assert!(traj_raw.contains("\"explicit_rewind\""));
+    assert!(traj_raw.contains("\"raw_output_bytes\""));
+
+    // Run 2: Zero compaction baseline
+    cfg.trajectory_path = None;
+    let mut s2_sess = AgentSession::create(
+        cfg,
+        Arc::new(ScriptedModel::new(vec![ScriptedModel::final_turn("Clean")])),
+    )
+    .await
+    .unwrap();
+    let s2 = s2_sess.run_prompt("Simple", None).await.unwrap();
+    s2_sess.shutdown().await;
+    assert!(s2.compaction_events.is_empty());
+    assert_eq!(s2.truncation_stats.repl_cells_total, 0);
+}
+
+#[tokio::test]
+async fn daemon_subagent_targeted_steer_cancel_and_session_isolation() {
+    use seffle::subagents::{SubagentControlOutcome, SubagentEventKind, SubagentStatus};
+
+    struct TwoChildModel;
+    #[async_trait]
+    impl ModelClient for TwoChildModel {
+        async fn complete(
+            &self,
+            req: ModelRequest,
+            _tx: Option<mpsc::UnboundedSender<ModelStreamEvent>>,
+        ) -> Result<ModelTurnOutput> {
+            let first = match req.input.first() {
+                Some(ContextItem::UserText { text }) => text.as_str(),
+                _ => "",
+            };
+            let joined: String = req
+                .input
+                .iter()
+                .filter_map(|i| match i {
+                    ContextItem::UserText { text } | ContextItem::DeveloperText { text } => {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            if first == "CHILD_ONE" {
+                if joined.contains("REDIRECT_PLAN_B") {
+                    let mut out = ScriptedModel::final_turn("CHILD_ONE_FOLLOWED_PLAN_B");
+                    out.usage = TokenUsage {
+                        input_tokens: 10_000,
+                        cached_input_tokens: 7_000,
+                        output_tokens: 200,
+                        reasoning_tokens: 0,
+                        total_tokens: 10_200,
+                    };
+                    return Ok(out);
+                }
+                // Wait in a reactive yield so targeted steering wakes us immediately!
+                return Ok(ScriptedModel::repl_turn(
+                    "c1_wait",
+                    "yield_until(timeout_ms=10000)",
+                ));
+            }
+            if first == "CHILD_TWO" {
+                // Sleep in a reactive yield until cancelled!
+                return Ok(ScriptedModel::repl_turn(
+                    "c2_wait",
+                    "yield_until(timeout_ms=10000)",
+                ));
+            }
+
+            // Parent session
+            if joined.contains("[seffle:wake_event") {
+                return Ok(ScriptedModel::final_turn(&format!("PARENT_WOKE: {joined}")));
+            }
+            Ok(ScriptedModel::repl_turn(
+                "parent_spawn",
+                "a1 = agents.spawn('CHILD_ONE')\na2 = agents.spawn('CHILD_TWO')\nyield_until(agents=[a1, a2], wait_all=True, timeout_ms=10000)",
+            ))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = SeffleConfig::default();
+    cfg.cwd = dir.path().to_path_buf();
+    cfg.repl_mode = ReplMode::Python;
+    cfg.journal_dir = None;
+
+    let mgr = Arc::new(SessionManager::new(cfg.clone(), Arc::new(TwoChildModel)));
+    let parent_info = mgr.create_session(cfg.clone()).await.unwrap();
+    let other_info = mgr.create_session(cfg).await.unwrap();
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let mgr_run = mgr.clone();
+    let pid = parent_info.session_id.clone();
+    let prompt_handle = tokio::spawn(async move {
+        mgr_run
+            .prompt(&pid, "Launch two children", Some(ev_tx))
+            .await
+    });
+
+    // Wait until both children appear in `list_subagents` (non-blocking while parent is yielding!)
+    let mut children = Vec::new();
+    for _ in 0..80 {
+        children = mgr.list_subagents(&parent_info.session_id).await.unwrap();
+        if children.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(children.len(), 2, "expected 2 running children");
+    let c1_id = children[0].id.clone();
+    let c2_id = children[1].id.clone();
+    assert_eq!(children[0].parent_session_id, parent_info.session_id);
+
+    // Cross-session isolation: `other_info` MUST NOT be able to list, steer, or cancel parent's children!
+    assert!(mgr.list_subagents(&other_info.session_id).await.unwrap().is_empty());
+    let bad_steer = mgr
+        .steer_subagent(&other_info.session_id, &c1_id, "HIJACK".into())
+        .await
+        .unwrap();
+    assert_eq!(bad_steer.outcome, SubagentControlOutcome::NotFound);
+    let bad_cancel = mgr
+        .cancel_subagent(&other_info.session_id, &c2_id)
+        .await
+        .unwrap();
+    assert_eq!(bad_cancel.outcome, SubagentControlOutcome::NotFound);
+
+    // Targeted steer on child 1 + targeted cancel on child 2 while parent is parked!
+    let steer_res = mgr
+        .steer_subagent(&parent_info.session_id, &c1_id, "REDIRECT_PLAN_B".into())
+        .await
+        .unwrap();
+    assert_eq!(steer_res.outcome, SubagentControlOutcome::Applied);
+
+    let cancel_res = mgr
+        .cancel_subagent(&parent_info.session_id, &c2_id)
+        .await
+        .unwrap();
+    assert_eq!(cancel_res.outcome, SubagentControlOutcome::Applied);
+
+    let summary = prompt_handle.await.unwrap().unwrap();
+    assert!(
+        summary.assistant_text.contains("CHILD_ONE_FOLLOWED_PLAN_B"),
+        "expected steered child 1 output: {}",
+        summary.assistant_text
+    );
+    assert!(
+        summary.assistant_text.contains("Cancelled"),
+        "expected cancelled child 2 status: {}",
+        summary.assistant_text
+    );
+    // Child 1's 10,000 input tokens counted ONCE (not 20,000!)
+    assert!(
+        summary.turn_usage.input_tokens >= 10_000 && summary.turn_usage.input_tokens < 15_000,
+        "usage must be rolled up once: {:?}",
+        summary.turn_usage
+    );
+
+    // Verify lifecycle events included Started, Steered, Cancelled, and Completed!
+    let mut sub_events = Vec::new();
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let AgentEvent::SubagentEvent { kind, snapshot, .. } = ev {
+            sub_events.push((kind, snapshot.id, snapshot.status));
+        }
+    }
+    assert!(sub_events.iter().any(|(k, _, _)| *k == SubagentEventKind::Started));
+    assert!(sub_events.iter().any(|(k, id, _)| *k == SubagentEventKind::Steered && id == &c1_id));
+    assert!(sub_events.iter().any(|(k, id, st)| *k == SubagentEventKind::Cancelled && id == &c2_id && matches!(st, SubagentStatus::Cancelled)));
+    assert!(sub_events.iter().any(|(k, id, _)| *k == SubagentEventKind::Completed && id == &c1_id));
+
+    mgr.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn opt_in_repl_var_recovery_across_restart_and_corrupt_file_fallback() {
+    let ws = tempfile::tempdir().unwrap();
+    let jdir = tempfile::tempdir().unwrap();
+
+    let mut cfg = SeffleConfig::default();
+    cfg.cwd = ws.path().to_path_buf();
+    cfg.repl_mode = ReplMode::Python;
+    cfg.journal_dir = Some(jdir.path().to_path_buf());
+
+    // Manager 1: define a JSON index, an unselected var, and a non-JSON object; opt-in save only selected!
+    let m1 = Arc::new(ScriptedModel::new(vec![
+        ScriptedModel::repl_turn(
+            "save_1",
+            "saved_idx = {'files': ['a.rs', 'b.rs'], 'count': 2}\nephemeral_var = 999\nnon_json_obj = object()\nres = ctx.save_vars(['saved_idx', 'non_json_obj'])\n(res['saved'], len(res['skipped']))",
+        ),
+        ScriptedModel::final_turn("Saved index."),
+    ]));
+    let mgr1 = SessionManager::new(cfg.clone(), m1);
+    let info = mgr1.create_session(cfg.clone()).await.unwrap();
+    let s1 = mgr1.prompt(&info.session_id, "Build index", None).await.unwrap();
+    assert_eq!(s1.assistant_text, "Saved index.");
+    mgr1.shutdown_all().await;
+
+    // Manager 2 (fresh process simulation): restore session & verify saved_idx survived while ephemeral_var did not!
+    let m2 = Arc::new(ScriptedModel::new(vec![ScriptedModel::final_turn("ok")]));
+    let mgr2 = SessionManager::new(cfg.clone(), m2);
+    mgr2.load_session(&info.session_id, None, &[]).await.unwrap();
+
+    let check = mgr2
+        .eval_direct(
+            &info.session_id,
+            "(saved_idx['count'], saved_idx['files'], 'ephemeral_var' in globals())",
+            Some(5000),
+        )
+        .await
+        .unwrap();
+    assert!(check.error.is_none(), "err: {:?}", check.error);
+    assert_eq!(
+        check.value.as_deref(),
+        Some("(2, ['a.rs', 'b.rs'], False)")
+    );
+    let items2 = mgr2.context_items(&info.session_id).await.unwrap();
+    assert!(
+        items2.iter().any(|i| matches!(
+            i,
+            ContextItem::DeveloperText { text } if text.contains("restored saved JSON vars: [saved_idx]")
+        )),
+        "expected restore report in handoff block"
+    );
+    mgr2.shutdown_all().await;
+
+    // Manager 3: corrupt `.vars.json` MUST leave transcript recovery 100% intact!
+    let vars_path = jdir.path().join(format!("{}.vars.json", info.session_id));
+    std::fs::write(&vars_path, b"{not valid json!!!").unwrap();
+
+    let m3 = Arc::new(ScriptedModel::new(vec![ScriptedModel::final_turn("ok")]));
+    let mgr3 = SessionManager::new(cfg, m3);
+    mgr3.load_session(&info.session_id, None, &[]).await.unwrap();
+    let items3 = mgr3.context_items(&info.session_id).await.unwrap();
+    assert!(
+        items3.iter().any(|i| matches!(
+            i,
+            ContextItem::UserText { text } if text.contains("Build index")
+        )),
+        "transcript history must survive corrupt vars file"
+    );
+    assert!(
+        items3.iter().any(|i| matches!(
+            i,
+            ContextItem::DeveloperText { text } if text.contains("corrupt or oversized")
+        )),
+        "corrupt vars file should be reported cleanly"
+    );
+    mgr3.shutdown_all().await;
+}

@@ -128,6 +128,13 @@ impl AcpServer {
                     "mcpCapabilities": {
                         "http": true,
                         "sse": true
+                    },
+                    "_meta": {
+                        "seffle": {
+                            "cellOperations": true,
+                            "subagentControl": true,
+                            "replVarRecovery": true
+                        }
                     }
                 },
                 "agentInfo": {
@@ -292,6 +299,49 @@ impl AcpServer {
                 self.manager.steer(session_id, text).await?;
                 Ok(json!({ "queued": true }))
             }
+            "_seffle/subagents/list" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing sessionId"))?;
+                let children = self.manager.list_subagents(session_id).await?;
+                Ok(json!({
+                    "sessionId": session_id,
+                    "subagents": children
+                }))
+            }
+            "_seffle/subagents/cancel" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing sessionId"))?;
+                let agent_id = params
+                    .get("agentId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing agentId"))?;
+                let res = self.manager.cancel_subagent(session_id, agent_id).await?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "_seffle/subagents/steer" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing sessionId"))?;
+                let agent_id = params
+                    .get("agentId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing agentId"))?;
+                let text = params
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing text"))?
+                    .to_string();
+                let res = self
+                    .manager
+                    .steer_subagent(session_id, agent_id, text)
+                    .await?;
+                Ok(serde_json::to_value(res)?)
+            }
             other => anyhow::bail!("unsupported ACP method '{other}'"),
         }
     }
@@ -322,83 +372,7 @@ impl AcpServer {
 
         let pump = tokio::spawn(async move {
             while let Some(ev) = ev_rx.recv().await {
-                let update = match ev {
-                    AgentEvent::TextDelta { delta } => {
-                        saw_text_delta_c.store(true, std::sync::atomic::Ordering::SeqCst);
-                        Some(json!({
-                            "sessionUpdate": "agent_message_chunk",
-                            "content": { "type": "text", "text": delta }
-                        }))
-                    }
-                    AgentEvent::ReasoningDelta { delta } => Some(json!({
-                        "sessionUpdate": "agent_thought_chunk",
-                        "content": { "type": "text", "text": delta }
-                    })),
-                    AgentEvent::StreamReset => {
-                        saw_text_delta_c.store(false, std::sync::atomic::Ordering::SeqCst);
-                        Some(json!({
-                            "sessionUpdate": "agent_thought_chunk",
-                            "content": { "type": "text", "text": "\n[stream interrupted — retrying]\n" }
-                        }))
-                    }
-                    AgentEvent::ReplStarted { call_id, code, .. } => Some(json!({
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": call_id,
-                        "title": "repl",
-                        "kind": "execute",
-                        "status": "in_progress",
-                        "rawInput": { "code": code }
-                    })),
-                    AgentEvent::ReplFinished { call_id, output, .. } => {
-                        let failed = output.error.is_some() || output.timed_out || output.state_lost;
-                        let rendered = output.format_for_model(repl_mode, 4000, None);
-                        Some(json!({
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": call_id,
-                            "status": if failed { "failed" } else { "completed" },
-                            "content": [{
-                                "type": "content",
-                                "content": { "type": "text", "text": rendered }
-                            }],
-                            "rawOutput": output
-                        }))
-                    }
-                    AgentEvent::ContextRewound { report } => Some(json!({
-                        "sessionUpdate": "agent_thought_chunk",
-                        "content": {
-                            "type": "text",
-                            "text": format!(
-                                "\n[ctx.rewind -> {}: kept {} prefix blocks, collapsed {}, net freed ~{} tokens]\n",
-                                report.target_label,
-                                report.preserved_prefix_blocks,
-                                report.collapsed_blocks,
-                                report.net_tokens_freed
-                            )
-                        }
-                    })),
-                    AgentEvent::YieldWaiting { spec } => Some(json!({
-                        "sessionUpdate": "agent_thought_chunk",
-                        "content": {
-                            "type": "text",
-                            "text": format!("\n[yielding on jobs={:?} agents={:?}]\n", spec.job_ids, spec.agent_ids)
-                        }
-                    })),
-                    AgentEvent::YieldWoke { result } => Some(json!({
-                        "sessionUpdate": "agent_thought_chunk",
-                        "content": {
-                            "type": "text",
-                            "text": format!("\n[woke via {} in {}ms]\n", result.triggered_by, result.elapsed_ms)
-                        }
-                    })),
-                    AgentEvent::SteeringInjected { text } => Some(json!({
-                        "sessionUpdate": "agent_thought_chunk",
-                        "content": {
-                            "type": "text",
-                            "text": format!("\n[mid-turn steering applied: {text}]\n")
-                        }
-                    })),
-                    AgentEvent::TurnCompleted { .. } => None,
-                };
+                let update = agent_event_to_acp_update(ev, repl_mode, &saw_text_delta_c);
                 if let Some(u) = update {
                     let notif = json!({
                         "jsonrpc": "2.0",
@@ -615,4 +589,156 @@ async fn send_json(writer: &Arc<Mutex<tokio::io::Stdout>>, val: &Value) -> Resul
     guard.write_all(line.as_bytes()).await?;
     guard.flush().await?;
     Ok(())
+}
+
+/// Convert an internal `AgentEvent` to an ACP `session/update` payload.
+/// Backwards-compatible with standard ACP clients while attaching structured host-observed cell
+/// operations (`_meta.seffle.op` / `_meta.seffle.operations`) and child subagent lifecycle updates
+/// (`_meta.seffle.subagent`) without adding any tokens to model context.
+pub fn agent_event_to_acp_update(
+    ev: AgentEvent,
+    repl_mode: ReplMode,
+    saw_text_delta: &std::sync::atomic::AtomicBool,
+) -> Option<Value> {
+    match ev {
+        AgentEvent::TextDelta { delta } => {
+            saw_text_delta.store(true, std::sync::atomic::Ordering::SeqCst);
+            Some(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": delta }
+            }))
+        }
+        AgentEvent::ReasoningDelta { delta } => Some(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": { "type": "text", "text": delta }
+        })),
+        AgentEvent::StreamReset => {
+            saw_text_delta.store(false, std::sync::atomic::Ordering::SeqCst);
+            Some(json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "\n[stream interrupted — retrying]\n" }
+            }))
+        }
+        AgentEvent::ReplStarted { call_id, code, .. } => Some(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": call_id,
+            "title": "repl",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "code": code }
+        })),
+        AgentEvent::ReplOpObserved { call_id, op, .. } => {
+            let locations: Vec<Value> = op
+                .paths
+                .iter()
+                .map(|p| json!({ "path": p }))
+                .collect();
+            let mut update = json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": call_id,
+                "status": "in_progress",
+                "_meta": {
+                    "seffle": {
+                        "op": op
+                    }
+                }
+            });
+            if !locations.is_empty() {
+                update["locations"] = Value::Array(locations);
+            }
+            Some(update)
+        }
+        AgentEvent::ReplFinished {
+            call_id,
+            output,
+            ops,
+            ..
+        } => {
+            let failed = output.error.is_some() || output.timed_out || output.state_lost;
+            let rendered = output.format_for_model(repl_mode, 4000, None);
+            let mut seen_paths = std::collections::HashSet::new();
+            let mut locations = Vec::new();
+            for op in &ops.operations {
+                for p in &op.paths {
+                    if seen_paths.insert(p.clone()) {
+                        locations.push(json!({ "path": p }));
+                    }
+                }
+            }
+            let mut update = json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": call_id,
+                "status": if failed { "failed" } else { "completed" },
+                "content": [{
+                    "type": "content",
+                    "content": { "type": "text", "text": rendered }
+                }],
+                "rawOutput": output,
+                "_meta": {
+                    "seffle": {
+                        "operations": ops
+                    }
+                }
+            });
+            if !locations.is_empty() {
+                update["locations"] = Value::Array(locations);
+            }
+            Some(update)
+        }
+        AgentEvent::ContextRewound { report } => Some(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {
+                "type": "text",
+                "text": format!(
+                    "\n[ctx.rewind -> {}: kept {} prefix blocks, collapsed {}, net freed ~{} tokens]\n",
+                    report.target_label,
+                    report.preserved_prefix_blocks,
+                    report.collapsed_blocks,
+                    report.net_tokens_freed
+                )
+            }
+        })),
+        AgentEvent::YieldWaiting { spec } => Some(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {
+                "type": "text",
+                "text": format!("\n[yielding on jobs={:?} agents={:?}]\n", spec.job_ids, spec.agent_ids)
+            }
+        })),
+        AgentEvent::YieldWoke { result } => Some(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {
+                "type": "text",
+                "text": format!("\n[woke via {} in {}ms]\n", result.triggered_by, result.elapsed_ms)
+            }
+        })),
+        AgentEvent::SteeringInjected { text } => Some(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {
+                "type": "text",
+                "text": format!("\n[mid-turn steering applied: {text}]\n")
+            }
+        })),
+        AgentEvent::SubagentEvent {
+            parent_session_id,
+            kind,
+            snapshot,
+        } => Some(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {
+                "type": "text",
+                "text": format!("\n[subagent {} {:?}]\n", snapshot.id, kind)
+            },
+            "_meta": {
+                "seffle": {
+                    "subagent": {
+                        "parentSessionId": parent_session_id,
+                        "event": kind,
+                        "snapshot": snapshot
+                    }
+                }
+            }
+        })),
+        AgentEvent::TurnCompleted { .. } => None,
+    }
 }

@@ -4,6 +4,7 @@ use crate::context::{BlockKind, Checkpoint, ContextBlock, ContextSnapshot, Conte
 use crate::llm::{ContextItem, ImageAttachment, ModelClient, TokenUsage};
 use crate::mcp::McpManager;
 use crate::repl::EvalOutput;
+use crate::subagents::{SubagentControlResult, SubagentSnapshot, SubagentSupervisor};
 use crate::wait::SteerQueue;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -508,6 +509,9 @@ struct ManagedSession {
     pending_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// Kept outside `session` mutex so `steer` wakes parked `WakeMux` yields in <1ms without blocking!
     steer: SteerQueue,
+    /// Kept outside `session` mutex so daemon/ACP clients can list, steer, and cancel children
+    /// scoped strictly to this owning session without waiting for the parent turn to finish!
+    subagents: SubagentSupervisor,
 }
 
 pub struct SessionInfo {
@@ -574,6 +578,7 @@ impl SessionManager {
         let _ = self.journal.record_created(&meta);
 
         let steer = session.steer_queue();
+        let subagents = session.subagents_handle();
         self.sessions.lock().await.insert(
             info.session_id.clone(),
             Arc::new(ManagedSession {
@@ -584,6 +589,7 @@ impl SessionManager {
                 queued_prompts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 pending_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 steer,
+                subagents,
             }),
         );
         Ok(info)
@@ -665,6 +671,7 @@ impl SessionManager {
         };
         let created_at = loaded.meta.created_at;
         let steer = session.steer_queue();
+        let subagents = session.subagents_handle();
         self.sessions.lock().await.insert(
             info.session_id.clone(),
             Arc::new(ManagedSession {
@@ -679,6 +686,7 @@ impl SessionManager {
                 queued_prompts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 pending_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 steer,
+                subagents,
             }),
         );
         Ok(info)
@@ -815,6 +823,33 @@ impl SessionManager {
         let entry = self.get(session_id).await?;
         entry.steer.push(text).await;
         Ok(())
+    }
+
+    /// List all child subagents belonging strictly to `session_id` (non-blocking, late-attach safe).
+    pub async fn list_subagents(&self, session_id: &str) -> Result<Vec<SubagentSnapshot>> {
+        let entry = self.get(session_id).await?;
+        Ok(entry.subagents.list().await)
+    }
+
+    /// Cancel a specific child subagent belonging strictly to `session_id` without blocking on the parent turn.
+    pub async fn cancel_subagent(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<SubagentControlResult> {
+        let entry = self.get(session_id).await?;
+        Ok(entry.subagents.cancel_child(agent_id).await)
+    }
+
+    /// Steer a specific child subagent belonging strictly to `session_id` without blocking on the parent turn.
+    pub async fn steer_subagent(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        text: String,
+    ) -> Result<SubagentControlResult> {
+        let entry = self.get(session_id).await?;
+        Ok(entry.subagents.steer_child(agent_id, text).await)
     }
 
     pub async fn eval_direct(

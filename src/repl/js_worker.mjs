@@ -131,11 +131,40 @@ const yield_until = (opts = {}) =>
     timeout_ms: opts.timeout_ms ?? 300000,
   });
 
+const JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
 const ctxApi = {
   stats: () => hostCall("ctx.stats"),
   checkpoint: (name, include_current = true) => hostCall("ctx.checkpoint", { name, include_current: Boolean(include_current) }),
   rewind: (target, summary, keep_vars = []) => hostCall("ctx.rewind", { target, summary, keep_vars }),
   compact: (summary, keep_vars = []) => hostCall("ctx.compact", { summary, keep_vars }),
+  save_vars: (names) => {
+    const req = typeof names === "string" ? [names] : Array.isArray(names) ? names.map(String) : [];
+    const payload = {};
+    const skipped = [];
+    for (const k of req) {
+      if (!k || BUILTIN_KEYS.has(k) || !JS_IDENT_RE.test(k) || k.startsWith("__")) {
+        skipped.push(`${k} (invalid/builtin name)`);
+        continue;
+      }
+      if (!(k in sandbox)) {
+        skipped.push(`${k} (not defined)`);
+        continue;
+      }
+      const v = sandbox[k];
+      if (v === undefined || typeof v === "function" || typeof v === "symbol") {
+        skipped.push(`${k} (not JSON-serializable: ${typeof v})`);
+        continue;
+      }
+      try {
+        payload[k] = JSON.parse(JSON.stringify(v));
+      } catch (e) {
+        skipped.push(`${k} (not JSON-serializable: ${e.message})`);
+      }
+    }
+    return hostCall("ctx.save_vars", { vars: payload, skipped });
+  },
+  saved_vars: () => hostCall("ctx.saved_vars"),
 };
 
 const jobsApi = {
@@ -459,6 +488,22 @@ rl.on("line", async (line) => {
   }
   if (msg.type === "eval") send({ type: "eval_result", result: await evalCell(msg.cell_index, msg.code) });
   else if (msg.type === "memory_manifest") send({ type: "memory_manifest_result", manifest: formatManifest(msg.keep_vars) });
+  else if (msg.type === "restore_vars") {
+    const rawVars = msg.vars && typeof msg.vars === "object" ? msg.vars : {};
+    const restored = [];
+    const skipped = [];
+    for (const [k, v] of Object.entries(rawVars)) {
+      if (!k || BUILTIN_KEYS.has(k) || !JS_IDENT_RE.test(k) || k.startsWith("__")) {
+        skipped.push(`${k} (invalid/builtin name)`);
+        continue;
+      }
+      sandbox[k] = v;
+      restored.push(k);
+    }
+    restored.sort();
+    skipped.sort();
+    send({ type: "restore_vars_result", restored, skipped });
+  }
   else if (msg.type === "reset") { initSandbox(); send({ type: "reset_ok" }); }
   else if (msg.type === "shutdown") process.exit(0);
 });

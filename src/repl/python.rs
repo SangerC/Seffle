@@ -1,5 +1,5 @@
 use crate::config::ReplMode;
-use crate::repl::{EvalOutput, HostBridge, ReplBackend};
+use crate::repl::{EvalOutput, HostBridge, ReplBackend, VarRestoreReport};
 use crate::workspace::DetectedEnv;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -470,6 +470,38 @@ impl ReplBackend for PythonRepl {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string())
+    }
+
+    async fn restore_vars(
+        &mut self,
+        vars: &serde_json::Map<String, Value>,
+    ) -> Result<VarRestoreReport> {
+        self.send_json(&json!({ "type": "restore_vars", "vars": vars }))
+            .await?;
+        let line = tokio::time::timeout(Duration::from_secs(5), self.lines.next_line())
+            .await
+            .context("timed out waiting for Python restore_vars")??
+            .context("Python worker closed while restoring vars")?;
+        let msg: Value = serde_json::from_str(line.trim())?;
+        let restored = msg
+            .get("restored")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let skipped = msg
+            .get("skipped")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(VarRestoreReport { restored, skipped })
     }
 
     async fn reset(&mut self) -> Result<()> {
