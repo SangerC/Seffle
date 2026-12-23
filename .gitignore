@@ -1,0 +1,12 @@
+/target
+*.seffle.tmp
+/benchmarks/bin
+/jobs
+__pycache__/
+*.py[cod]
+.env
+.env.*
+auth.json
+.DS_Store
+Thumbs.db
+

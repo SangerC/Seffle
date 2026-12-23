@@ -1,0 +1,23 @@
+{
+  "name": "seffle-starter-v1",
+  "tasks": [
+    {
+      "id": "batch_fix_bugs",
+      "prompt": "There are bugs across math_ops.py and text_ops.py causing test_all.py to fail. Find and fix all bugs, then verify test_all.py passes.",
+      "setup_files": {
+        "math_ops.py": "def moving_avg(xs, k):\n    if k <= 0:\n        raise ValueError('k must be > 0')\n    return [sum(xs[i:i+k]) / k for i in range(len(xs) - k)]\n\ndef clamp(val, lo, hi):\n    if val < lo:\n        return hi\n    if val > hi:\n        return lo\n    return val\n",
+        "text_ops.py": "def slugify(s):\n    return '-'.join(s.strip().lower().split(' '))\n\ndef word_counts(s):\n    out = {}\n    for w in s.lower().split():\n        out[w] = out.get(w, 1) + 1\n    return out\n",
+        "test_all.py": "from math_ops import moving_avg, clamp\nfrom text_ops import slugify, word_counts\n\nassert moving_avg([1, 2, 3, 4], 2) == [1.5, 2.5, 3.5], moving_avg([1, 2, 3, 4], 2)\nassert clamp(-5, 0, 10) == 0\nassert clamp(15, 0, 10) == 10\nassert clamp(5, 0, 10) == 5\nassert slugify('  Hello   World  ') == 'hello-world', slugify('  Hello   World  ')\nassert word_counts('a b a') == {'a': 2, 'b': 1}, word_counts('a b a')\nprint('ALL_PASSED')\n"
+      },
+      "verify_cmd": "python3 test_all.py"
+    },
+    {
+      "id": "log_triage_report",
+      "prompt": "Analyze server.log (containing mixed INFO/WARN/ERROR lines with JSON payloads) and write summary.json containing {\"total_errors\": int, \"top_service\": str, \"p95_latency_ms\": int} computed over ERROR entries only (using nearest-rank p95).",
+      "setup_files": {
+        "server.log": "INFO {\"service\":\"auth\",\"latency_ms\":12}\nERROR {\"service\":\"payments\",\"latency_ms\":420}\nWARN {\"service\":\"search\",\"latency_ms\":90}\nERROR {\"service\":\"payments\",\"latency_ms\":850}\nERROR {\"service\":\"auth\",\"latency_ms\":310}\nERROR {\"service\":\"payments\",\"latency_ms\":1200}\nINFO {\"service\":\"payments\",\"latency_ms\":15}\nERROR {\"service\":\"search\",\"latency_ms\":500}\nERROR {\"service\":\"payments\",\"latency_ms\":610}\n"
+      },
+      "verify_cmd": "python3 -c \"import json; d=json.load(open('summary.json')); assert d=={'total_errors':6,'top_service':'payments','p95_latency_ms':1200}, d\""
+    }
+  ]
+}
