@@ -47,6 +47,8 @@ pub struct BenchTask {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReviewEvalResult {
+    #[serde(default)]
+    pub training_eligible: bool,
     pub matched_findings: usize,
     pub expected_findings: usize,
     pub false_alarms: usize,
@@ -197,6 +199,8 @@ pub struct SftExportStats {
     pub rollouts_scanned: usize,
     pub exported: usize,
     pub skipped_failed: usize,
+    #[serde(default)]
+    pub skipped_unverified_reviews: usize,
     pub skipped_max_rounds: usize,
     pub skipped_empty: usize,
 }
@@ -238,6 +242,16 @@ pub fn export_sft_dataset(
         stats.rollouts_scanned += 1;
         if only_passed && (!rollout.result.passed || rollout.result.error.is_some()) {
             stats.skipped_failed += 1;
+            continue;
+        }
+        if only_passed
+            && rollout
+                .result
+                .review
+                .as_ref()
+                .is_some_and(|r| !r.training_eligible)
+        {
+            stats.skipped_unverified_reviews += 1;
             continue;
         }
         if let Some(cap) = max_rounds {
@@ -289,110 +303,112 @@ fn materialize_task(workdir: &Path, task: &BenchTask) -> Result<()> {
     Ok(())
 }
 
-/// Evaluate a code-review response against `expected_findings` or a clean-control check.
-/// Supports either JSON `{"findings": [{"file": "...", "summary": "..."}]}` or plain markdown text.
-pub fn evaluate_review_output(task: &BenchTask, assistant_text: &str) -> ReviewEvalResult {
-    let lower = assistant_text.to_ascii_lowercase();
-    let parsed_findings: Option<Vec<Value>> = extract_json_findings(assistant_text);
-
-    if task.is_clean_control {
-        let false_alarms = if let Some(arr) = &parsed_findings {
-            arr.len()
-        } else {
-            let explicitly_clean = lower.contains("no issues found")
-                || lower.contains("no bugs found")
-                || lower.contains("no findings")
-                || lower.contains("lgtm")
-                || lower.contains("looks good")
-                || lower.contains("\"findings\": []")
-                || lower.contains("\"findings\":[]");
-            if explicitly_clean {
-                0
-            } else {
-                // Count bullet/numbered findings mentioning severity markers
-                let flagged = assistant_text
-                    .lines()
-                    .filter(|l| {
-                        let t = l.trim().to_ascii_lowercase();
-                        (t.starts_with('-') || t.starts_with('*') || t.starts_with("p0") || t.starts_with("p1"))
-                            && (t.contains("bug")
-                                || t.contains("issue")
-                                || t.contains("vulnerability")
-                                || t.contains("p0")
-                                || t.contains("p1")
-                                || t.contains("error"))
-                    })
-                    .count();
-                flagged.max(1)
-            }
-        };
-        return ReviewEvalResult {
-            matched_findings: 0,
-            expected_findings: 0,
-            false_alarms,
-            is_clean_control: true,
-        };
-    }
-
-    let mut matched = 0usize;
-    for ef in &task.expected_findings {
-        let file_lc = ef.file.to_ascii_lowercase();
-        let file_base = Path::new(&ef.file)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&ef.file)
-            .to_ascii_lowercase();
-
-        let is_match = if let Some(arr) = &parsed_findings {
-            arr.iter().any(|item| {
-                let item_str = item.to_string().to_ascii_lowercase();
-                let item_file = item
-                    .get("file")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let file_hit = item_file.contains(&file_lc)
-                    || item_file.contains(&file_base)
-                    || item_str.contains(&file_lc);
-                let kw_hit = ef.keywords.is_empty()
-                    || ef
-                        .keywords
-                        .iter()
-                        .any(|kw| item_str.contains(&kw.to_ascii_lowercase()));
-                file_hit && kw_hit
-            })
-        } else {
-            let file_hit = lower.contains(&file_lc) || lower.contains(&file_base);
-            let kw_hit = ef.keywords.is_empty()
-                || ef
-                    .keywords
-                    .iter()
-                    .any(|kw| lower.contains(&kw.to_ascii_lowercase()));
-            file_hit && kw_hit
-        };
-        if is_match {
-            matched += 1;
-        }
-    }
-
-    ReviewEvalResult {
-        matched_findings: matched,
-        expected_findings: task.expected_findings.len(),
-        false_alarms: 0,
-        is_clean_control: false,
-    }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewReply {
+    findings: Vec<ReportedFinding>,
 }
 
-fn extract_json_findings(text: &str) -> Option<Vec<Value>> {
-    // Direct JSON object or ```json ... ``` fenced block with a `findings` array.
-    let candidate = if let Some(idx) = text.find("```json") {
-        let rest = &text[idx + 7..];
-        rest.split("```").next().unwrap_or(rest).trim()
-    } else {
-        text.trim()
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportedFinding {
+    file: String,
+    summary: String,
+    severity: Option<String>,
+}
+
+fn review_path(path: &str) -> Option<&str> {
+    let path = path.trim_start_matches("./");
+    path.split('/')
+        .all(|part| !matches!(part, "" | "." | ".."))
+        .then_some(path)
+}
+
+fn matches_claim(expected: &ExpectedFinding, summary: &str) -> bool {
+    static DENIAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"\b(?:no (?:\w+ ){0,2}(?:bugs?|issues?|defects?|findings?|leaks?)|(?:does not|doesn't|never) leak)\b",
+        )
+        .unwrap()
+    });
+    let lower = summary.to_ascii_lowercase();
+    !summary.trim().is_empty()
+        && !DENIAL.is_match(&lower)
+        && (expected.keywords.is_empty()
+            || expected
+                .keywords
+                .iter()
+                .any(|kw| !kw.trim().is_empty() && lower.contains(&kw.to_ascii_lowercase())))
+}
+
+fn matches_finding(expected: &ExpectedFinding, finding: &ReportedFinding) -> bool {
+    review_path(&expected.file).is_some_and(|path| review_path(&finding.file) == Some(path))
+        && matches_claim(expected, &finding.summary)
+}
+
+/// Markdown remains useful for benchmark comparisons. Only structured replies can
+/// qualify as passing review demonstrations for supervised fine-tuning.
+pub fn evaluate_review_output(task: &BenchTask, assistant_text: &str) -> ReviewEvalResult {
+    let text = assistant_text.trim();
+    let json = text
+        .strip_prefix("```json")
+        .and_then(|body| body.strip_suffix("```"))
+        .unwrap_or(text);
+    let mut result = ReviewEvalResult {
+        is_clean_control: task.is_clean_control,
+        expected_findings: task.expected_findings.len(),
+        ..Default::default()
     };
-    let val: Value = serde_json::from_str(candidate).ok()?;
-    val.get("findings").and_then(|v| v.as_array()).cloned()
+    if let Ok(reply) = serde_json::from_str::<ReviewReply>(json) {
+        if task.is_clean_control {
+            result.false_alarms = reply.findings.len();
+            result.training_eligible = reply.findings.is_empty();
+            return result;
+        }
+        let mut matched = vec![false; task.expected_findings.len()];
+        let mut unambiguous = true;
+        for finding in &reply.findings {
+            unambiguous &= matches!(finding.severity.as_deref(), Some("P0" | "P1" | "P2"));
+            let mut candidates = task
+                .expected_findings
+                .iter()
+                .enumerate()
+                .filter(|(_, target)| matches_finding(target, finding));
+            if let Some((i, _)) = candidates.next() {
+                // A keyword overlap is insufficient to assign an ambiguous training label.
+                unambiguous &= !matched[i] && candidates.next().is_none();
+                matched[i] = true;
+            } else {
+                result.false_alarms += 1;
+            }
+        }
+        result.matched_findings = matched.iter().filter(|&&hit| hit).count();
+        result.training_eligible = unambiguous
+            && result.false_alarms == 0
+            && result.matched_findings == result.expected_findings;
+        return result;
+    }
+    if task.is_clean_control {
+        let statement = text.trim_end_matches(['.', '!']).to_ascii_lowercase();
+        result.false_alarms = usize::from(!matches!(
+            statement.as_str(),
+            "no issues found" | "no bugs found" | "no findings" | "lgtm" | "looks good"
+        ));
+    } else if !text.starts_with(['{', '[', '`']) {
+        for expected in &task.expected_findings {
+            if text.lines().any(|line| {
+                let Some(path) = review_path(&expected.file) else {
+                    return false;
+                };
+                line.split(|c: char| c.is_whitespace() || "`:,()".contains(c))
+                    .any(|word| review_path(word) == Some(path))
+                    && matches_claim(expected, &line.replace(path, ""))
+            }) {
+                result.matched_findings += 1;
+            }
+        }
+    }
+    result
 }
 
 async fn run_seffle_task(
@@ -919,6 +935,76 @@ mod tests {
             r#"{"findings":[{"file":"src/app.js","summary":"imagined issue"}]}"#,
         );
         assert_eq!(clean_fp.false_alarms, 1);
+    }
+
+    #[test]
+    fn review_labels_require_a_matching_path_and_summary() {
+        let suite: BenchSuite =
+            serde_json::from_str(include_str!("../benchmarks/review_suite.json")).unwrap();
+        let task = suite
+            .tasks
+            .iter()
+            .find(|t| t.id == "review_pool_leak")
+            .unwrap();
+        for answer in [
+            r#"{"findings":[{"file":"src/pool.py","summary":"Incorrect branch","severity":"leak"}]}"#,
+            r#"{"findings":[{"file":"src/pool.py.bak","summary":"connection leak"}]}"#,
+            r#"{"findings":[{"file":"pool.py","summary":"src/pool.py leaks"}]}"#,
+            r#"{"findings":[{"file":"src/pool.py","summary":"The pool does not leak."}]}"#,
+            "src/pool.py: unrelated\nother.py: leak",
+        ] {
+            assert_eq!(
+                evaluate_review_output(task, answer).matched_findings,
+                0,
+                "{answer}"
+            );
+        }
+        let answer = r#"```json
+{"findings":[{"file":"./src/pool.py","severity":"P1","summary":"The connection leaks on exception."}]}
+```"#;
+        assert!(evaluate_review_output(task, answer).training_eligible);
+        let clean = suite
+            .tasks
+            .iter()
+            .find(|t| t.id == "review_clean_control")
+            .unwrap();
+        for answer in [
+            "```json\n{\"findings\":[]}\n```\n- P1 bug",
+            r#"{"findings":null}"#,
+            "",
+        ] {
+            assert!(evaluate_review_output(clean, answer).false_alarms > 0);
+        }
+        let old: ReviewEvalResult = serde_json::from_value(json!({
+            "matched_findings":1,"expected_findings":1,"false_alarms":0,"is_clean_control":false
+        }))
+        .unwrap();
+        assert!(!old.training_eligible);
+    }
+
+    #[test]
+    fn only_unique_complete_matches_qualify_for_training() {
+        let suite: BenchSuite =
+            serde_json::from_str(include_str!("../benchmarks/review_suite.json")).unwrap();
+        let task = suite
+            .tasks
+            .iter()
+            .find(|t| t.id == "review_pool_leak")
+            .unwrap();
+        let hit =
+            json!({"file":"src/pool.py","summary":"Connection leaks on exception","severity":"P1"});
+        for extra in [
+            hit.clone(),
+            json!({"file":"src/other.py","summary":"Unrelated issue","severity":"P2"}),
+        ] {
+            let answer = json!({"findings":[hit,extra]}).to_string();
+            let result = evaluate_review_output(task, &answer);
+            assert_eq!(result.matched_findings, 1);
+            assert!(!result.training_eligible);
+        }
+        let markdown = evaluate_review_output(task, "- P1 src/pool.py: connection leak");
+        assert_eq!(markdown.matched_findings, 1);
+        assert!(!markdown.training_eligible);
     }
 
     #[test]

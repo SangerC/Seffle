@@ -15,8 +15,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import random
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -122,35 +124,90 @@ def make_refactor_task(idx: int, rng: random.Random) -> dict:
     }
 
 
-def make_review_task(idx: int, clean: bool) -> dict:
-    if clean:
-        return {
-            "id": f"train_review_clean_{idx:03d}",
-            "prompt": 'Review `changes.diff` and `src/util.py` for real bugs. Do not edit files. Return JSON: {"findings": [{"file": "...", "severity": "P0|P1|P2", "summary": "..."}]}. If clean, return {"findings": []}.',
-            "setup_files": {
-                "changes.diff": (
-                    "diff --git a/src/util.py b/src/util.py\n--- a/src/util.py\n+++ b/src/util.py\n"
-                    "@@ -1,4 +1,6 @@\n def safe_div(a: float, b: float, default: float = 0.0) -> float:\n+    if b == 0:\n+        return default\n     return a / b\n"
-                ),
-                "src/util.py": "def safe_div(a: float, b: float, default: float = 0.0) -> float:\n    if b == 0:\n        return default\n    return a / b\n",
-            },
-            "expected_findings": [],
-            "is_clean_control": True,
-        }
+@dataclass(frozen=True)
+class ReviewCase:
+    name: str
+    contract: str
+    before: str
+    correct: str
+    broken: str
+    keywords: tuple[str, ...]
+
+
+def review_case(pair: int) -> ReviewCase:
+    size = 3 + pair // 5
+    cases = (
+        ReviewCase(
+            "recent",
+            f"Return the last {size} items in input order.",
+            f"return items[max(0, len(items) - {size}):]",
+            f"return items[-{size}:]",
+            f"return items[:{size}]",
+            ("first", "oldest", "prefix", "start"),
+        ),
+        ReviewCase(
+            "pages",
+            f"Count pages of {size} items, including a partial final page.",
+            f"return sum(1 for _ in range(0, len(items), {size}))",
+            f"return (len(items) + {size - 1}) // {size}",
+            f"return len(items) // {size}",
+            ("partial", "remainder", "round", "floor", "undercount"),
+        ),
+        ReviewCase(
+            "qualifying",
+            f"Keep scores at least {size}, preserving order and duplicates.",
+            f"return list(filter(lambda score: score >= {size}, items))",
+            f"return [score for score in items if score >= {size}]",
+            f"return [score for score in items if score > {size}]",
+            ("equal", "exclusive", "threshold", "boundary"),
+        ),
+        ReviewCase(
+            "top_scores",
+            f"Return the highest {size} scores in descending order without changing the input.",
+            f"return sorted(items)[::-1][:{size}]",
+            f"return sorted(items, reverse=True)[:{size}]",
+            f"items.sort(reverse=True)\n    return items[:{size}]",
+            ("mutat", "in place", "in-place", "modif", "side effect"),
+        ),
+        ReviewCase(
+            "batch_totals",
+            f"Sum each consecutive group of {size} items, including the last short group.",
+            f"return [sum(items[i:i+{size}]) for i in range(0, len(items), {size})]",
+            f"return list(map(sum, (items[i:i+{size}] for i in range(0, len(items), {size}))))",
+            f"return [sum(items[i:i+{size}]) for i in range(0, len(items), {size + 1})]",
+            ("skip", "stride", "step", "gap", "drop"),
+        ),
+    )
+    return cases[pair % len(cases)]
+
+
+def make_review_task(idx: int, clean: bool) -> dict[str, object]:
+    case = review_case(idx // 8)
+    path = f"src/{case.name}.py"
+    header = f'def {case.name}(items: list[int]) -> {"int" if case.name == "pages" else "list[int]"}:\n    """{case.contract}"""\n    '
+    before = header + case.before + "\n"
+    after = header + (case.correct if clean else case.broken) + "\n"
+    patch = difflib.unified_diff(
+        before.splitlines(keepends=True),
+        after.splitlines(keepends=True),
+        fromfile=f"a/{path}",
+        tofile=f"b/{path}",
+    )
     return {
-        "id": f"train_review_bug_{idx:03d}",
-        "prompt": 'Review `changes.diff` and `src/retry.py` for real bugs. Do not edit files. Return JSON: {"findings": [{"file": "...", "severity": "P0|P1|P2", "summary": "..."}]}. If clean, return {"findings": []}.',
+        "id": f"train_review_{'clean' if clean else 'bug'}_{idx:03d}",
+        "prompt": (
+            f"Review `changes.diff` and `{path}` for real bugs. Do not edit files. "
+            'Return JSON: {"findings": [{"file": "...", "severity": "P0|P1|P2", "summary": "..."}]}. '
+            'If clean, return {"findings": []}.'
+        ),
         "setup_files": {
-            "changes.diff": (
-                "diff --git a/src/retry.py b/src/retry.py\n--- a/src/retry.py\n+++ b/src/retry.py\n"
-                "@@ -1,7 +1,6 @@\n def retry(fn, attempts=3):\n-    last = None\n     for _ in range(attempts):\n         try:\n             return fn()\n         except Exception as e:\n-            last = e\n-    raise last\n+            continue\n+    return None\n"
-            ),
-            "src/retry.py": "def retry(fn, attempts=3):\n    for _ in range(attempts):\n        try:\n            return fn()\n        except Exception as e:\n            continue\n    return None\n",
+            path: after,
+            "changes.diff": f"diff --git a/{path} b/{path}\n" + "".join(patch),
         },
-        "expected_findings": [
-            {"file": "src/retry.py", "keywords": ["swallow", "exception", "raise", "none", "silent"]}
-        ],
-        "is_clean_control": False,
+        "expected_findings": []
+        if clean
+        else [{"file": path, "keywords": list(case.keywords)}],
+        "is_clean_control": clean,
     }
 
 
@@ -177,7 +234,11 @@ def main() -> None:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     suite = {"name": f"seffle-synth-train-n{len(tasks)}", "tasks": tasks}
     args.out.write_text(json.dumps(suite, indent=2), encoding="utf-8")
-    print(f"Wrote {len(tasks)} training tasks to {args.out}")
+    reviews = [task for task in tasks if "expected_findings" in task]
+    distinct = {json.dumps(task["setup_files"], sort_keys=True) for task in reviews}
+    print(
+        f"Wrote {len(tasks)} training tasks to {args.out} ({len(distinct)} distinct review inputs out of {len(reviews)})"
+    )
 
 
 if __name__ == "__main__":

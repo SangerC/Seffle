@@ -1173,3 +1173,83 @@ async fn timing_breakdown_separates_ttft_stream_body_and_repl_and_prompt_profile
     assert!(!default_instr.contains("Aim for 5–7 inspection rounds"));
     drop(default_model);
 }
+
+#[tokio::test]
+async fn only_passed_exports_structured_review_controls_and_discards_false_passes() -> Result<()> {
+    use seffle::bench::{BenchSuite, export_sft_dataset, run_suite_opts};
+
+    let suite: BenchSuite = serde_json::from_str(include_str!("../benchmarks/review_suite.json"))?;
+    let pool = "review_pool_leak";
+    let clean = "review_clean_control";
+    let cases = [
+        (
+            pool,
+            "denial",
+            r#"{"findings":[{"file":"src/pool.py","severity":"P2","summary":"The connection is always returned on exception. There is no leak."}]}"#,
+        ),
+        (
+            pool,
+            "wrong_directory",
+            r#"{"findings":[{"file":"unrelated/pool.py","severity":"P2","summary":"The cache has a memory leak."}]}"#,
+        ),
+        (
+            clean,
+            "contradiction",
+            "No findings on formatting.\n- P1 bug: clamp drops valid values.",
+        ),
+        (clean, "clean", r#"{"findings":[]}"#),
+        (
+            pool,
+            "bug",
+            r#"{"findings":[{"file":"src/pool.py","severity":"P1","summary":"An exception skips release and leaks a connection."}]}"#,
+        ),
+        (clean, "markdown", "No findings"),
+    ];
+    let mut tasks = Vec::new();
+    let mut turns = Vec::new();
+    for (source, id, answer) in cases {
+        let mut task = suite.tasks.iter().find(|t| t.id == source).unwrap().clone();
+        task.id = id.into();
+        tasks.push(task);
+        turns.push(ScriptedModel::final_turn(answer));
+    }
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("suite.json");
+    let rollouts = dir.path().join("rollouts");
+    let output = dir.path().join("training.jsonl");
+    std::fs::write(
+        &input,
+        serde_json::to_vec(&json!({"name":"review","tasks":tasks}))?,
+    )?;
+    let cfg = SeffleConfig {
+        journal_dir: None,
+        ..Default::default()
+    };
+    let results = run_suite_opts(
+        &input,
+        &["seffle:python".into()],
+        &cfg,
+        Arc::new(ScriptedModel::new(turns)),
+        Some(&rollouts),
+    )
+    .await?;
+    assert!(results.iter().all(|r| r.error.is_none()));
+    assert_eq!(
+        results.iter().map(|r| r.passed).collect::<Vec<_>>(),
+        [false, false, false, true, true, true]
+    );
+
+    let stats = export_sft_dataset(&rollouts, &output, true, Some(7))?;
+    assert_eq!(stats.skipped_unverified_reviews, 1);
+    let mut ids = Vec::new();
+    for line in std::fs::read_to_string(&output)?.lines() {
+        let record: serde_json::Value = serde_json::from_str(line)?;
+        ids.push(record["metadata"]["task_id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(ids, ["bug", "clean"]);
+    assert_eq!(
+        export_sft_dataset(&rollouts, &output, false, None)?.exported,
+        cases.len()
+    );
+    Ok(())
+}
