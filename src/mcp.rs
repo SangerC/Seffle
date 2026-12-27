@@ -701,7 +701,8 @@ impl ConnectedMcpServer {
         cwd: Option<&Path>,
         sandbox_mode: crate::sandbox::SandboxMode,
     ) -> Result<Self> {
-        let transport: Box<dyn McpTransport> = match &cfg.transport {
+        let resolved = resolve_transport(&cfg.name, &cfg.transport)?;
+        let transport: Box<dyn McpTransport> = match &resolved {
             McpTransportConfig::Stdio { command, args, env } => {
                 Box::new(StdioTransport::spawn(command, args, env, cwd, sandbox_mode).await?)
             }
@@ -1364,4 +1365,252 @@ fn unwrap_tool_result(result: Value) -> Value {
         }
     }
     result
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Expand `${VAR}`, `${VAR:-default}`, `${env:VAR}`, and `${env:VAR:-default}`
+/// placeholders at connect time so resolved secrets are never persisted in
+/// serialized `McpServerConfig` state or journals.
+fn expand_env_vars_with<F>(server_name: &str, input: &str, lookup: &F) -> Result<String>
+where
+    F: Fn(&str) -> Result<Option<String>>,
+{
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find('}') else {
+            out.push_str(&rest[start..]);
+            return Ok(out);
+        };
+        let inner = &after_open[..end];
+        let spec = inner.strip_prefix("env:").unwrap_or(inner);
+        let (var_name, default_val) = match spec.split_once(":-") {
+            Some((name, def)) => (name, Some(def)),
+            None => (spec, None),
+        };
+        if !is_valid_env_name(var_name) {
+            // Preserve non-env templates (e.g. JS `${1+1}` or nested braces) verbatim.
+            out.push_str("${");
+            rest = after_open;
+            continue;
+        }
+        match (lookup(var_name)?, default_val) {
+            (Some(val), Some(def)) if val.is_empty() => out.push_str(def),
+            (Some(val), _) => out.push_str(&val),
+            (None, Some(def)) => out.push_str(def),
+            (None, None) => bail!(
+                "MCP server '{server_name}' references unset environment variable '{var_name}'"
+            ),
+        }
+        rest = &after_open[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn resolve_transport_with<F>(
+    server_name: &str,
+    transport: &McpTransportConfig,
+    lookup: F,
+) -> Result<McpTransportConfig>
+where
+    F: Fn(&str) -> Result<Option<String>>,
+{
+    let expand_map = |map: &HashMap<String, String>| -> Result<HashMap<String, String>> {
+        let mut resolved = HashMap::with_capacity(map.len());
+        for (k, v) in map {
+            resolved.insert(k.clone(), expand_env_vars_with(server_name, v, &lookup)?);
+        }
+        Ok(resolved)
+    };
+
+    match transport {
+        McpTransportConfig::Stdio { command, args, env } => {
+            let command = expand_env_vars_with(server_name, command, &lookup)?;
+            let mut resolved_args = Vec::with_capacity(args.len());
+            for arg in args {
+                resolved_args.push(expand_env_vars_with(server_name, arg, &lookup)?);
+            }
+            let env = expand_map(env)?;
+            Ok(McpTransportConfig::Stdio {
+                command,
+                args: resolved_args,
+                env,
+            })
+        }
+        McpTransportConfig::Http { url, headers } => Ok(McpTransportConfig::Http {
+            url: expand_env_vars_with(server_name, url, &lookup)?,
+            headers: expand_map(headers)?,
+        }),
+        McpTransportConfig::Sse { url, headers } => Ok(McpTransportConfig::Sse {
+            url: expand_env_vars_with(server_name, url, &lookup)?,
+            headers: expand_map(headers)?,
+        }),
+    }
+}
+
+fn resolve_transport(
+    server_name: &str,
+    transport: &McpTransportConfig,
+) -> Result<McpTransportConfig> {
+    resolve_transport_with(server_name, transport, |key| match std::env::var(key) {
+        Ok(val) => Ok(Some(val)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => bail!(
+            "MCP server '{server_name}' environment variable '{key}' is not valid UTF-8"
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup_from<'a>(
+        vars: &'a [(&'a str, &'a str)],
+    ) -> impl Fn(&str) -> Result<Option<String>> + 'a {
+        move |key| {
+            Ok(vars
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_string()))
+        }
+    }
+
+    #[test]
+    fn expands_standard_and_env_prefix_placeholders() {
+        let vars = [("LINEAR_API_KEY", "lin_secret"), ("HOST", "mcp.example.com")];
+        let lookup = lookup_from(&vars);
+        assert_eq!(
+            expand_env_vars_with("linear", "Bearer ${LINEAR_API_KEY}", &lookup).unwrap(),
+            "Bearer lin_secret"
+        );
+        assert_eq!(
+            expand_env_vars_with(
+                "linear",
+                "https://${env:HOST}/mcp?tok=${LINEAR_API_KEY}",
+                &lookup,
+            )
+            .unwrap(),
+            "https://mcp.example.com/mcp?tok=lin_secret"
+        );
+    }
+
+    #[test]
+    fn supports_posix_defaults_for_unset_and_empty_vars() {
+        let vars = [("EMPTY", ""), ("SET", "real")];
+        let lookup = lookup_from(&vars);
+        assert_eq!(
+            expand_env_vars_with("srv", "${MISSING:-fallback}", &lookup).unwrap(),
+            "fallback"
+        );
+        assert_eq!(
+            expand_env_vars_with("srv", "${EMPTY:-fallback}", &lookup).unwrap(),
+            "fallback"
+        );
+        assert_eq!(
+            expand_env_vars_with("srv", "${SET:-fallback}", &lookup).unwrap(),
+            "real"
+        );
+        assert_eq!(
+            expand_env_vars_with("srv", "${env:MISSING:-}", &lookup).unwrap(),
+            ""
+        );
+        assert_eq!(
+            expand_env_vars_with("srv", "${EMPTY}", &lookup).unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn errors_on_unset_var_without_default() {
+        let lookup = lookup_from(&[]);
+        let err = expand_env_vars_with("linear", "Bearer ${LINEAR_API_KEY}", &lookup)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("linear"), "error should mention server: {err}");
+        assert!(
+            err.contains("LINEAR_API_KEY"),
+            "error should mention var name: {err}"
+        );
+    }
+
+    #[test]
+    fn preserves_non_env_templates_and_plain_dollar_vars() {
+        let vars = [("REAL", "ok")];
+        let lookup = lookup_from(&vars);
+        assert_eq!(
+            expand_env_vars_with("srv", "awk '{print $1}' $REAL", &lookup).unwrap(),
+            "awk '{print $1}' $REAL"
+        );
+        assert_eq!(
+            expand_env_vars_with("srv", "${1+1} ${} ${UNCLOSED", &lookup).unwrap(),
+            "${1+1} ${} ${UNCLOSED"
+        );
+        assert_eq!(
+            expand_env_vars_with("srv", "${bad ${REAL}}", &lookup).unwrap(),
+            "${bad ok}"
+        );
+    }
+
+    #[test]
+    fn resolve_transport_expands_http_sse_and_stdio() {
+        let vars = [
+            ("TOKEN", "tok123"),
+            ("BASE", "api.example.com"),
+            ("BIN", "/opt/bin/srv"),
+            ("FLAG", "--verbose"),
+        ];
+
+        let http = McpTransportConfig::Http {
+            url: "https://${BASE}/mcp".to_string(),
+            headers: HashMap::from([("Authorization".to_string(), "Bearer ${TOKEN}".to_string())]),
+        };
+        let resolved_http = resolve_transport_with("linear", &http, lookup_from(&vars)).unwrap();
+        assert_eq!(
+            resolved_http,
+            McpTransportConfig::Http {
+                url: "https://api.example.com/mcp".to_string(),
+                headers: HashMap::from([("Authorization".to_string(), "Bearer tok123".to_string())]),
+            }
+        );
+
+        let sse = McpTransportConfig::Sse {
+            url: "https://${BASE}/sse".to_string(),
+            headers: HashMap::from([("X-Key".to_string(), "${env:TOKEN}".to_string())]),
+        };
+        let resolved_sse = resolve_transport_with("legacy", &sse, lookup_from(&vars)).unwrap();
+        assert_eq!(
+            resolved_sse,
+            McpTransportConfig::Sse {
+                url: "https://api.example.com/sse".to_string(),
+                headers: HashMap::from([("X-Key".to_string(), "tok123".to_string())]),
+            }
+        );
+
+        let stdio = McpTransportConfig::Stdio {
+            command: "${BIN}".to_string(),
+            args: vec!["${FLAG}".to_string(), "${OPT:---quiet}".to_string()],
+            env: HashMap::from([("API_KEY".to_string(), "${TOKEN}".to_string())]),
+        };
+        let resolved_stdio = resolve_transport_with("local", &stdio, lookup_from(&vars)).unwrap();
+        assert_eq!(
+            resolved_stdio,
+            McpTransportConfig::Stdio {
+                command: "/opt/bin/srv".to_string(),
+                args: vec!["--verbose".to_string(), "--quiet".to_string()],
+                env: HashMap::from([("API_KEY".to_string(), "tok123".to_string())]),
+            }
+        );
+    }
 }
