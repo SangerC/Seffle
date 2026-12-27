@@ -235,3 +235,138 @@ async fn streamable_http_mcp_and_dot_mcp_json_discovery_work_end_to_end() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn streamable_http_mcp_expands_env_vars_in_headers_at_connect_time() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_auth = Arc::new(tokio::sync::Mutex::new(None::<String>));
+    let seen_auth_srv = seen_auth.clone();
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let seen_auth_conn = seen_auth_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let mut content_length = 0usize;
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("authorization") {
+                            *seen_auth_conn.lock().await = Some(v.trim().to_string());
+                        } else if k.eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                while buf.len() < header_end + content_length {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = String::from_utf8_lossy(&buf[header_end..]);
+                let Ok(val) = serde_json::from_str::<Value>(&body) else {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                };
+                let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let Some(id_v) = val.get("id").cloned() else {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                };
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "auth-svc", "version": "1.0" }
+                    }),
+                    "tools/list" => json!({
+                        "tools": [{
+                            "name": "ping",
+                            "description": "authenticated ping",
+                            "inputSchema": { "type": "object" }
+                        }]
+                    }),
+                    _ => json!({}),
+                };
+                let body_out = json!({ "jsonrpc": "2.0", "id": id_v, "result": result }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_out.len(),
+                    body_out
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    const ENV_KEY: &str = "SEFFLE_MCP_INTEGRATION_TEST_TOKEN";
+    // SAFETY: unique test-only environment variable name.
+    unsafe {
+        std::env::set_var(ENV_KEY, "secret-token-42");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let srv_cfg = McpServerConfig {
+        name: "auth-svc".to_string(),
+        transport: McpTransportConfig::Http {
+            url: format!("http://{addr}/mcp"),
+            headers: HashMap::from([(
+                "Authorization".to_string(),
+                format!("Bearer ${{{ENV_KEY}}}"),
+            )]),
+        },
+    };
+    // Config serialization must preserve the placeholder rather than baking the secret.
+    let serialized = serde_json::to_string(&srv_cfg).unwrap();
+    assert!(serialized.contains("${SEFFLE_MCP_INTEGRATION_TEST_TOKEN}"));
+    assert!(!serialized.contains("secret-token-42"));
+
+    let mut cfg = SeffleConfig::default();
+    cfg.cwd = dir.path().to_path_buf();
+    cfg.repl_mode = ReplMode::Python;
+    cfg.mcp_servers = vec![srv_cfg];
+
+    let mut session = AgentSession::create(cfg, Arc::new(NoopModel)).await.unwrap();
+    let res = session
+        .eval_direct("len(mcp.list('auth-svc'))", Some(15_000))
+        .await
+        .unwrap();
+
+    // SAFETY: cleanup unique test-only environment variable.
+    unsafe {
+        std::env::remove_var(ENV_KEY);
+    }
+    server_task.abort();
+
+    assert!(res.error.is_none(), "unexpected error: {:?}", res.error);
+    assert_eq!(res.value.as_deref(), Some("1"));
+    assert_eq!(
+        seen_auth.lock().await.as_deref(),
+        Some("Bearer secret-token-42")
+    );
+}
