@@ -38,15 +38,15 @@ def grep(pattern: str, path: str = '.', glob_filter: str | None = None, context:
 def glob(pattern: str = '**/*', path: str = '.', max_files: int = 2000) -> list[str]: ...
 def run(cmd: str, timeout: float = 15.0, cwd: str | None = None, pty: bool = False, check: bool = False, kill_on_timeout: bool = False) -> CmdResult: ...
 def sh(cmd: str, cwd: str | None = None, timeout: float = 30.0, check: bool = False, pty: bool = False, kill_on_timeout: bool = False) -> CmdResult: ...
-def wait(jobs=None, agents=None, until: str | None = None, wait_all: bool = False, timeout_ms: int = 30000) -> dict: ...
-def yield_until(jobs=None, agents=None, until: str | None = None, wait_all: bool = False, timeout_ms: int = 300000) -> dict: ...
+def wait(jobs=None, agents=None, mcp=None, until: str | None = None, wait_all: bool = False, timeout_ms: int = 30000) -> dict: ...
+def yield_until(jobs=None, agents=None, mcp=None, until: str | None = None, wait_all: bool = False, timeout_ms: int = 300000) -> dict: ...
 # jobs.{spawn(command, cwd=None, pty=False), wait, tail, output, list, kill}
 # agents.{spawn(task, cwd=None, model=None, mode=None, max_steps=24, inherit_prefix=False), wait, status, list, cancel}
 # ctx.{stats(), vars(), save_vars(names), saved_vars(), checkpoint(name, include_current=True), rewind(target, summary, keep_vars=None), compact(summary, keep_vars=None)}
 ```",
         ReplMode::Js => "\
 REPL Mode: persistent Node.js (`repl` tool; top-level `await`, `require`, `process`, and concurrent `Promise.all`/`Promise.race` supported; global variables and `out[cell_idx]` persist across turns).
-Helpers in scope: `await read`, `await write`, `await edit`, `await apply_patch`, `await grep`, `await glob`, `await run` (`sh`), `await wait({jobs, agents, until, wait_all, timeout_ms})`, `await yield_until({...})`, `await ctx.{stats,checkpoint,rewind,compact}`, `await jobs.{spawn,wait,tail,output,list,kill}`, `await agents.{spawn,wait,status,list,cancel}`, `await mcp.{servers,list,help,call}` / `await mcp.<server>.<tool>(args)`.",
+Helpers in scope: `await read`, `await write`, `await edit`, `await apply_patch`, `await grep`, `await glob`, `await run` (`sh`), `await wait({jobs, agents, mcp, until, wait_all, timeout_ms})`, `await yield_until({...})`, `await ctx.{stats,checkpoint,rewind,compact}`, `await jobs.{spawn,wait,tail,output,list,kill}`, `await agents.{spawn,wait,status,list,cancel}`, `await mcp.{servers,list,help,call,spawn,result,cancel,tasks}` / `await mcp.<server>.<tool>(args)`.",
         ReplMode::Bash => "\
 REPL Mode: persistent Bash shell (`repl` tool). Working directory, shell variables, and functions persist across turns; raw cell outputs are saved in `$SEFFLE_OUT/<cell>.txt`.
 Built-in bridged helpers: `apply_patch <<'EOF' ... EOF`, `ctx_stats`, `ctx_checkpoint <name>`, `ctx_rewind <target> <summary>`, `ctx_compact <summary>`, `job_spawn <cmd>`, `job_wait <id> [regex]`, `job_yield <id> [regex]`, `agent_spawn <task>`, `agent_fork <task>`, `agent_wait <id>`, `agent_yield <id>`, `wait_any '<json>'`, `yield_any '<json>'`, `mcp_list`, `mcp_call <server> <tool> [json]`.",
@@ -74,15 +74,15 @@ Built-in bridged helpers: `apply_patch <<'EOF' ... EOF`, `ctx_stats`, `ctx_check
     } else {
         match config.repl_mode {
             ReplMode::Python => format!(
-                "\n- MCP servers (lazy-connected on first call): {} — use `mcp.list()`, `mcp.help(server, tool=None)`, `mcp.<server>.<tool>(**kwargs)`, `mcp.resources()`, `mcp.read_resource(server, uri)`, `mcp.prompts()`, `mcp.get_prompt(server, name, **kwargs)`.",
+                "\n- MCP servers (lazy-connected on first call): {} — use `mcp.list(server, query=None)`, `mcp.help(server, tool=None, query=None)`, `mcp.<server>.<tool>(**kwargs)`, `mcp.spawn/result/cancel`, `mcp.resources(server)`, `mcp.read_resource(server, uri)`, `mcp.prompts(server)`, `mcp.get_prompt(server, name, **kwargs)`.",
                 mcp_server_names.join(", ")
             ),
             ReplMode::Js => format!(
-                "\n- MCP servers (lazy-connected on first call): {} — use `await mcp.list()`, `await mcp.help(server, tool)`, `await mcp.<server>.<tool>(args)`, `await mcp.resources()`, `await mcp.read_resource(server, uri)`.",
+                "\n- MCP servers (lazy-connected on first call): {} — use `await mcp.list(server, query)`, `await mcp.help(server, tool, query)`, `await mcp.<server>.<tool>(args)`, `await mcp.spawn/result/cancel`, `await mcp.resources(server)`, `await mcp.read_resource(server, uri)`.",
                 mcp_server_names.join(", ")
             ),
             ReplMode::Bash => format!(
-                "\n- MCP servers (lazy-connected on first call): {} — use `mcp_list` and `mcp_call <server> <tool> '<json>'`.",
+                "\n- MCP servers (lazy-connected on first call): {} — use `mcp_list [server] [query]`, `mcp_help <server> [tool]`, `mcp_call <server> <tool> '<json>'`, `mcp_spawn/result/cancel`.",
                 mcp_server_names.join(", ")
             ),
         }
@@ -748,7 +748,7 @@ fn format_skills_section(skills: &[SkillInfo], mode: ReplMode) -> String {
 
 pub fn format_wake_event(res: &WakeResult, max_chars: usize) -> String {
     let cap = max_chars.max(1024);
-    let item_count = (res.jobs.len() + res.agents.len()).max(1);
+    let item_count = (res.jobs.len() + res.agents.len() + res.mcp_tasks.len()).max(1);
     let per_item_cap = (cap / item_count).max(512);
 
     let mut s = format!(
@@ -781,6 +781,24 @@ pub fn format_wake_event(res: &WakeResult, max_chars: usize) -> String {
         s.push_str(&format!(
             "\n--- {} ({:?}, {} steps) ---\n{}",
             a.id, a.status, a.steps, excerpt
+        ));
+    }
+    for m in &res.mcp_tasks {
+        let body = if let Some(err) = &m.error {
+            format!("[error] {err}")
+        } else if let Some(val) = &m.result {
+            serde_json::to_string(val).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let excerpt = cap_str_with_note(
+            &body,
+            per_item_cap,
+            &format!("\n... [truncated; use mcp.result({:?}) for full value]", m.id),
+        );
+        s.push_str(&format!(
+            "\n--- {} ({}.{}, {:?}) ---\n{}",
+            m.id, m.server, m.tool, m.status, excerpt
         ));
     }
     cap_str_with_note(&s, cap, "\n... [wake_event truncated]")

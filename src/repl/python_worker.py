@@ -1,6 +1,7 @@
 import _thread
 import ast
 import io
+import itertools
 import json
 import linecache
 import os
@@ -322,6 +323,7 @@ def _extract_ids(items: Any) -> List[str]:
 def wait(
     jobs: Any = None,
     agents: Any = None,
+    mcp: Any = None,
     until: Optional[str] = None,
     wait_all: bool = False,
     timeout_ms: int = 30000,
@@ -331,6 +333,7 @@ def wait(
         {
             "job_ids": _extract_ids(jobs),
             "agent_ids": _extract_ids(agents),
+            "mcp_ids": _extract_ids(mcp),
             "until_regex": until,
             "wait_all": bool(wait_all),
             "timeout_ms": int(timeout_ms),
@@ -341,6 +344,7 @@ def wait(
 def yield_until(
     jobs: Any = None,
     agents: Any = None,
+    mcp: Any = None,
     until: Optional[str] = None,
     wait_all: bool = False,
     timeout_ms: int = 300000,
@@ -350,6 +354,7 @@ def yield_until(
         {
             "job_ids": _extract_ids(jobs),
             "agent_ids": _extract_ids(agents),
+            "mcp_ids": _extract_ids(mcp),
             "until_regex": until,
             "wait_all": bool(wait_all),
             "timeout_ms": int(timeout_ms),
@@ -458,14 +463,37 @@ class _McpApi:
     def servers(self) -> List[Dict[str, Any]]:
         return _host_call("mcp.servers")
 
-    def list(self, server: Optional[str] = None) -> List[Dict[str, Any]]:
-        return _host_call("mcp.list", {"server": server} if server else {})
+    def list(self, server: Optional[str] = None, query: Optional[str] = None) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {}
+        if server is not None:
+            params["server"] = server
+        if query is not None:
+            params["query"] = query
+        return _host_call("mcp.list", params)
 
-    def help(self, server: str, tool: Optional[str] = None) -> List[Dict[str, Any]]:
-        return _host_call("mcp.help", {"server": server, "tool": tool})
+    def help(self, server: str, tool: Optional[str] = None, query: Optional[str] = None) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {"server": server, "tool": tool}
+        if query is not None:
+            params["query"] = query
+        return _host_call("mcp.help", params)
 
-    def call(self, server: str, tool: str, **kwargs: Any) -> Any:
+    def call(self, server: str, tool: str, /, **kwargs: Any) -> Any:
         return _host_call("mcp.call", {"server": server, "tool": tool, "arguments": kwargs})
+
+    def spawn(self, server: str, tool: str, /, **kwargs: Any) -> str:
+        res = _host_call("mcp.spawn", {"server": server, "tool": tool, "arguments": kwargs})
+        return res["id"] if isinstance(res, dict) and "id" in res else str(res)
+
+    def result(self, task_id: Any) -> Dict[str, Any]:
+        ids = _extract_ids(task_id)
+        return _host_call("mcp.result", {"id": ids[0] if ids else None})
+
+    def cancel(self, task_id: Any) -> Dict[str, Any]:
+        ids = _extract_ids(task_id)
+        return _host_call("mcp.cancel", {"id": ids[0] if ids else None})
+
+    def tasks(self) -> List[Dict[str, Any]]:
+        return _host_call("mcp.tasks")
 
     def resources(self, server: Optional[str] = None) -> List[Dict[str, Any]]:
         return _host_call("mcp.resources", {"server": server} if server else {})
@@ -476,7 +504,7 @@ class _McpApi:
     def prompts(self, server: Optional[str] = None) -> List[Dict[str, Any]]:
         return _host_call("mcp.prompts", {"server": server} if server else {})
 
-    def get_prompt(self, server: str, name: str, **kwargs: Any) -> Any:
+    def get_prompt(self, server: str, name: str, /, **kwargs: Any) -> Any:
         return _host_call("mcp.get_prompt", {"server": server, "name": name, "arguments": kwargs})
 
     def __getattr__(self, server_name: str) -> _McpServerProxy:
@@ -550,9 +578,140 @@ def _format_memory_manifest(keep_vars: Optional[List[str]] = None) -> str:
     return "\n".join(lines)
 
 
+def _needs_structural_summary(val: Any, depth: int = 0, budget: Optional[List[int]] = None) -> bool:
+    if budget is None:
+        budget = [24]
+    budget[0] -= 1
+    if budget[0] <= 0:
+        return True
+    t = type(val)
+    if t is str:
+        return len(val) > 240
+    if t is bytes:
+        return len(val) > 120
+    if t in (list, tuple, set):
+        n = len(val)
+        if n > 12 or (depth >= 3 and n > 0):
+            return True
+        for item in itertools.islice(iter(val), 12):
+            if _needs_structural_summary(item, depth + 1, budget):
+                return True
+        return False
+    if t is dict:
+        n = len(val)
+        if n > 12 or (depth >= 3 and n > 0):
+            return True
+        for k, v in itertools.islice(val.items(), 12):
+            if _needs_structural_summary(k, depth + 1, budget) or _needs_structural_summary(v, depth + 1, budget):
+                return True
+        return False
+    return False
+
+
+def _safe_repr(val: Any, max_len: int = 240) -> tuple:
+    try:
+        r = repr(val)
+    except Exception as exc:
+        return f"<unreprable {type(val).__name__}: {type(exc).__name__}>", True
+    if len(r) > max_len:
+        head = max(16, max_len - 40)
+        return f"{r[:head]}...(len={len(r)})", True
+    return r, False
+
+
+def _summarize_expr(val: Any, depth: int, seen: set) -> tuple:
+    t = type(val)
+    if t is str:
+        if len(val) > 120:
+            return f"{val[:100]!r}...(len={len(val)})", True
+        return repr(val), False
+    if t is bytes:
+        if len(val) > 80:
+            return f"{val[:60]!r}...(len={len(val)})", True
+        return repr(val), False
+    if t not in (list, tuple, dict, set):
+        return _safe_repr(val, max_len=240)
+
+    obj_id = id(val)
+    if obj_id in seen:
+        return f"<circular {t.__name__}>", True
+    seen.add(obj_id)
+    try:
+        n = len(val)
+        if depth >= 3:
+            if t is dict:
+                sample_keys = [_safe_repr(k, max_len=60)[0] for k in itertools.islice(val.keys(), 4)]
+                more = f", +{n - 4} more" if n > 4 else ""
+                return f"dict(len={n}, keys=[{', '.join(sample_keys)}{more}])", n > 0
+            return f"{t.__name__}(len={n})", n > 0
+
+        truncated = False
+        if t in (list, tuple):
+            open_ch, close_ch = ("[", "]") if t is list else ("(", ")")
+            head_limit = 4 if depth == 0 else 3
+            parts: List[str] = []
+            if n > head_limit + 1:
+                truncated = True
+                for i in range(head_limit):
+                    s, tr = _summarize_expr(val[i], depth + 1, seen)
+                    truncated = truncated or tr
+                    parts.append(s)
+                omitted = n - head_limit - 1
+                parts.append(f"... (+{omitted} more)")
+                last_s, tr = _summarize_expr(val[-1], depth + 1, seen)
+                truncated = truncated or tr
+                parts.append(last_s)
+            else:
+                for item in val:
+                    s, tr = _summarize_expr(item, depth + 1, seen)
+                    truncated = truncated or tr
+                    parts.append(s)
+            body = ", ".join(parts)
+            if t is tuple and n == 1:
+                body += ","
+            prefix = f"{t.__name__}(len={n}) " if depth == 0 else ""
+            return f"{prefix}{open_ch}{body}{close_ch}", truncated
+
+        if t is dict:
+            max_keys = 10 if depth == 0 else 6
+            parts = []
+            for k, v in itertools.islice(val.items(), max_keys):
+                ks, trk = _summarize_expr(k, depth + 1, seen)
+                vs, trv = _summarize_expr(v, depth + 1, seen)
+                truncated = truncated or trk or trv
+                parts.append(f"{ks}: {vs}")
+            if n > max_keys:
+                truncated = True
+                parts.append(f"... (+{n - max_keys} more keys)")
+            prefix = f"dict(len={n}) " if depth == 0 else ""
+            return f"{prefix}{{{', '.join(parts)}}}", truncated
+
+        # set
+        if n == 0:
+            return "set()", False
+        max_items = 8 if depth == 0 else 4
+        parts = []
+        for item in itertools.islice(iter(val), max_items):
+            s, tr = _summarize_expr(item, depth + 1, seen)
+            truncated = truncated or tr
+            parts.append(s)
+        if n > max_items:
+            truncated = True
+            parts.append(f"... (+{n - max_items} more)")
+        prefix = f"set(len={n}) " if depth == 0 else ""
+        return f"{prefix}{{{', '.join(parts)}}}", truncated
+    finally:
+        seen.discard(obj_id)
+
+
 def _format_expr_value(val: Any) -> str:
     if isinstance(val, str):
         return val if ("\n" in val or len(val) > 60) else repr(val)
+    if type(val) in (list, tuple, dict, set) and _needs_structural_summary(val):
+        summary, truncated = _summarize_expr(val, 0, set())
+        if truncated:
+            return f"{summary}\n[structural summary; full value preserved in `_`]"
+        return summary
     return repr(val)
 
 

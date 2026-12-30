@@ -1,23 +1,28 @@
 use crate::config::{McpServerConfig, McpTransportConfig};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
-use tokio::sync::{Mutex, RwLock, oneshot};
+use tokio::sync::{Mutex, RwLock, oneshot, watch};
 use tokio::time::Duration;
 use tracing::{debug, warn};
 
 const MCP_STARTUP_TIMEOUT_SECS: u64 = 15;
 const MCP_CALL_TIMEOUT_SECS: u64 = 30;
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const MAX_ACTIVE_MCP_TASKS: usize = 32;
+const MAX_RETAINED_MCP_TASKS: usize = 256;
+const MAX_COMPACT_DESC_CHARS: usize = 140;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpToolInfo {
@@ -48,9 +53,46 @@ pub struct McpPromptInfo {
 pub struct McpServerSummary {
     pub name: String,
     pub transport: String,
+    #[serde(default)]
+    pub connected: bool,
     pub tools_count: usize,
     pub resources_count: usize,
     pub prompts_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTaskStatus {
+    Running,
+    Completed,
+    Failed { error: String },
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpTaskSnapshot {
+    pub id: String,
+    pub server: String,
+    pub tool: String,
+    pub status: McpTaskStatus,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+struct McpTaskEntry {
+    snap: McpTaskSnapshot,
+    abort_handle: Option<tokio::task::AbortHandle>,
+    bg_notified: bool,
+}
+
+impl McpTaskEntry {
+    fn is_done(&self) -> bool {
+        !matches!(self.snap.status, McpTaskStatus::Running)
+    }
 }
 
 #[async_trait]
@@ -900,6 +942,13 @@ fn normalize_ident(s: &str) -> String {
         .collect()
 }
 
+fn flatten_ident(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 /// When running under WSL Linux with a Windows ACP host, translate `C:\...` stdio commands/paths.
 fn normalize_wsl_path_if_needed(raw: &str) -> String {
     #[cfg(target_os = "linux")]
@@ -920,8 +969,8 @@ fn normalize_wsl_path_if_needed(raw: &str) -> String {
 
 /// Manages stdio, Streamable HTTP, and SSE MCP servers with **lazy on-demand connection**
 /// (zero startup penalty on `session/new` when MCP servers aren't touched!) and exposes their
-/// tools, resources, and prompts as native REPL functions.
-#[derive(Clone, Default)]
+/// tools, resources, prompts, and Rust-managed async `mcp.spawn` tasks as native REPL functions.
+#[derive(Clone)]
 pub struct McpManager {
     cwd: Option<PathBuf>,
     sandbox_mode: crate::sandbox::SandboxMode,
@@ -929,6 +978,15 @@ pub struct McpManager {
     alias_to_name: Arc<RwLock<HashMap<String, String>>>,
     connected: Arc<RwLock<HashMap<String, Arc<ConnectedMcpServer>>>>,
     connect_locks: Arc<RwLock<HashMap<String, Arc<Mutex<()>>>>>,
+    tasks: Arc<RwLock<HashMap<String, Arc<Mutex<McpTaskEntry>>>>>,
+    task_state_tx: Arc<watch::Sender<u64>>,
+    task_counter: Arc<AtomicUsize>,
+}
+
+impl Default for McpManager {
+    fn default() -> Self {
+        Self::register_lazy(&[])
+    }
 }
 
 impl McpManager {
@@ -961,6 +1019,7 @@ impl McpManager {
             alias_map.insert(normalize_ident(&c.name), c.name.clone());
             cfg_map.insert(c.name.clone(), c.clone());
         }
+        let (task_state_tx, _) = watch::channel(0u64);
         Self {
             cwd,
             sandbox_mode,
@@ -968,6 +1027,27 @@ impl McpManager {
             alias_to_name: Arc::new(RwLock::new(alias_map)),
             connected: Arc::new(RwLock::new(HashMap::new())),
             connect_locks: Arc::new(RwLock::new(HashMap::new())),
+            tasks: Arc::new(RwLock::new(HashMap::new())),
+            task_state_tx: Arc::new(task_state_tx),
+            task_counter: Arc::new(AtomicUsize::new(1)),
+        }
+    }
+
+    /// Share the lazy MCP server connection pool with a child subagent while isolating
+    /// per-session async `mcp.spawn` tasks so child shutdown never cancels parent/sibling
+    /// MCP tasks or steals their `[seffle:bg_done]` notices.
+    pub fn with_isolated_tasks(&self) -> Self {
+        let (task_state_tx, _) = watch::channel(0u64);
+        Self {
+            cwd: self.cwd.clone(),
+            sandbox_mode: self.sandbox_mode,
+            configs: self.configs.clone(),
+            alias_to_name: self.alias_to_name.clone(),
+            connected: self.connected.clone(),
+            connect_locks: self.connect_locks.clone(),
+            tasks: Arc::new(RwLock::new(HashMap::new())),
+            task_state_tx: Arc::new(task_state_tx),
+            task_counter: Arc::new(AtomicUsize::new(1)),
         }
     }
 
@@ -1075,6 +1155,10 @@ impl McpManager {
         if let Some(found) = srv.tools.iter().find(|t| normalize_ident(&t.name) == norm) {
             return &found.name;
         }
+        let flat = flatten_ident(tool);
+        if let Some(found) = srv.tools.iter().find(|t| flatten_ident(&t.name) == flat) {
+            return &found.name;
+        }
         tool
     }
 
@@ -1084,19 +1168,37 @@ impl McpManager {
         names
     }
 
+    /// List configured MCP servers WITHOUT forcing lazy connections to unconnected servers.
     pub async fn servers_summary(&self) -> Vec<McpServerSummary> {
-        self.ensure_all_connected().await;
-        let mut out: Vec<McpServerSummary> = self
-            .connected
-            .read()
-            .await
-            .values()
-            .map(|s| McpServerSummary {
-                name: s.name.clone(),
-                transport: s.transport.kind().to_string(),
-                tools_count: s.tools.len(),
-                resources_count: s.resources.len(),
-                prompts_count: s.prompts.len(),
+        let cfgs: Vec<McpServerConfig> = self.configs.read().await.values().cloned().collect();
+        let conn_map = self.connected.read().await;
+        let mut out: Vec<McpServerSummary> = cfgs
+            .into_iter()
+            .map(|cfg| {
+                if let Some(s) = conn_map.get(&cfg.name) {
+                    McpServerSummary {
+                        name: s.name.clone(),
+                        transport: s.transport.kind().to_string(),
+                        connected: true,
+                        tools_count: s.tools.len(),
+                        resources_count: s.resources.len(),
+                        prompts_count: s.prompts.len(),
+                    }
+                } else {
+                    let transport = match cfg.transport {
+                        McpTransportConfig::Stdio { .. } => "stdio",
+                        McpTransportConfig::Http { .. } => "http",
+                        McpTransportConfig::Sse { .. } => "sse",
+                    };
+                    McpServerSummary {
+                        name: cfg.name,
+                        transport: transport.to_string(),
+                        connected: false,
+                        tools_count: 0,
+                        resources_count: 0,
+                        prompts_count: 0,
+                    }
+                }
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1117,11 +1219,26 @@ impl McpManager {
         }
     }
 
+    pub async fn list_tools_filtered(
+        &self,
+        server: &str,
+        query: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let tools = self.ensure_connected(server).await?.tools.clone();
+        let matcher = query.filter(|q| !q.trim().is_empty()).map(ToolMatcher::new);
+        let out = tools
+            .into_iter()
+            .filter(|t| matcher.as_ref().is_none_or(|m| m.matches(t)))
+            .map(compact_tool_summary)
+            .collect();
+        Ok(out)
+    }
+
     pub async fn list_resources(&self, server: Option<&str>) -> Result<Vec<McpResourceInfo>> {
         match server {
             Some(s) => Ok(self.ensure_connected(s).await?.resources.clone()),
             None => {
-                self.ensure_all_connected().await;
+                // Keep MCP discovery strictly lazy: never spawn unconnected servers when server is omitted.
                 let mut out = Vec::new();
                 for srv in self.connected.read().await.values() {
                     out.extend(srv.resources.iter().cloned());
@@ -1135,7 +1252,7 @@ impl McpManager {
         match server {
             Some(s) => Ok(self.ensure_connected(s).await?.prompts.clone()),
             None => {
-                self.ensure_all_connected().await;
+                // Keep MCP discovery strictly lazy: never spawn unconnected servers when server is omitted.
                 let mut out = Vec::new();
                 for srv in self.connected.read().await.values() {
                     out.extend(srv.prompts.iter().cloned());
@@ -1145,24 +1262,340 @@ impl McpManager {
         }
     }
 
-    pub async fn help(&self, server: &str, tool: Option<&str>) -> Result<Vec<McpToolInfo>> {
+    pub async fn help(
+        &self,
+        server: &str,
+        tool: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<Vec<McpToolInfo>> {
         let srv = self.ensure_connected(server).await?;
+        let tool = tool.filter(|t| !t.trim().is_empty());
+        let query = query.filter(|q| !q.trim().is_empty());
+
         if let Some(t) = tool {
             let resolved = self.resolve_tool_name(&srv, t);
-            Ok(srv
+            let exact: Vec<McpToolInfo> = srv
                 .tools
                 .iter()
                 .filter(|item| item.name == resolved)
                 .cloned()
-                .collect())
-        } else {
-            Ok(srv.tools.clone())
+                .collect();
+            if !exact.is_empty() {
+                return Ok(exact);
+            }
+            // Fall back to substring/regex search over name + description when no exact name matches.
+            let m = ToolMatcher::new(t);
+            return Ok(srv
+                .tools
+                .iter()
+                .filter(|item| m.matches(item))
+                .cloned()
+                .collect());
         }
+
+        if let Some(q) = query {
+            let m = ToolMatcher::new(q);
+            return Ok(srv
+                .tools
+                .iter()
+                .filter(|item| m.matches(item))
+                .cloned()
+                .collect());
+        }
+
+        Ok(srv.tools.clone())
+    }
+
+    fn bump_task_state(&self) {
+        self.task_state_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    pub fn subscribe_task_state(&self) -> watch::Receiver<u64> {
+        self.task_state_tx.subscribe()
+    }
+
+    pub async fn task_exists(&self, id: &str) -> bool {
+        self.tasks.read().await.contains_key(id)
+    }
+
+    pub async fn is_task_done(&self, id: &str) -> bool {
+        let Some(entry) = self.tasks.read().await.get(id).cloned() else {
+            return true;
+        };
+        entry.lock().await.is_done()
+    }
+
+    pub async fn spawn_tool(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: Value,
+        workspace: &crate::workspace::WorkspaceFs,
+    ) -> Result<McpTaskSnapshot> {
+        // Resolve canonical server name FIRST so policy rules on canonical names cannot be
+        // bypassed with underscore/case aliases (and unknown servers fail synchronously).
+        let canonical_server = self.resolve_canonical_name(server).await?;
+        workspace.check_policy(&crate::workspace::PolicyAction::CallMcp {
+            server: canonical_server.clone(),
+            tool: tool.to_string(),
+        })?;
+
+        // Enforce bounded concurrent active tasks and prune oldest completed/notified tasks if full.
+        {
+            let entries: Vec<(String, Arc<Mutex<McpTaskEntry>>)> = self
+                .tasks
+                .read()
+                .await
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let mut active = 0usize;
+            let mut evictable: Vec<(DateTime<Utc>, String)> = Vec::new();
+            for (k, e) in &entries {
+                let g = e.lock().await;
+                if !g.is_done() {
+                    active += 1;
+                } else if g.bg_notified {
+                    evictable.push((g.snap.started_at, k.clone()));
+                }
+            }
+            if active >= MAX_ACTIVE_MCP_TASKS {
+                bail!("too many concurrent async MCP tasks (max={MAX_ACTIVE_MCP_TASKS})");
+            }
+            if entries.len() >= MAX_RETAINED_MCP_TASKS {
+                evictable.sort_by_key(|(ts, _)| *ts);
+                let to_drop = (entries.len() + 1).saturating_sub(MAX_RETAINED_MCP_TASKS);
+                let mut map = self.tasks.write().await;
+                for (_, k) in evictable.into_iter().take(to_drop) {
+                    map.remove(&k);
+                }
+            }
+        }
+
+        let id = format!(
+            "mcp_{}",
+            self.task_counter.fetch_add(1, Ordering::SeqCst)
+        );
+        let snap = McpTaskSnapshot {
+            id: id.clone(),
+            server: canonical_server.clone(),
+            tool: tool.to_string(),
+            status: McpTaskStatus::Running,
+            started_at: Utc::now(),
+            finished_at: None,
+            result: None,
+            error: None,
+        };
+        let entry = Arc::new(Mutex::new(McpTaskEntry {
+            snap: snap.clone(),
+            abort_handle: None,
+            bg_notified: false,
+        }));
+        self.tasks.write().await.insert(id.clone(), entry.clone());
+
+        let this = self.clone();
+        let tool_owned = tool.to_string();
+        let ws_clone = workspace.clone();
+        let entry_c = entry.clone();
+        let jh = tokio::spawn(async move {
+            let outcome = this
+                .call_tool_checked(&canonical_server, &tool_owned, arguments, &ws_clone)
+                .await;
+            {
+                let mut g = entry_c.lock().await;
+                if matches!(g.snap.status, McpTaskStatus::Running) {
+                    g.snap.finished_at = Some(Utc::now());
+                    g.abort_handle = None;
+                    match outcome {
+                        Ok(val) => {
+                            g.snap.status = McpTaskStatus::Completed;
+                            g.snap.result = Some(val);
+                        }
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            g.snap.status = McpTaskStatus::Failed { error: msg.clone() };
+                            g.snap.error = Some(msg);
+                        }
+                    }
+                }
+            }
+            this.bump_task_state();
+        });
+        {
+            let mut g = entry.lock().await;
+            if matches!(g.snap.status, McpTaskStatus::Running) {
+                g.abort_handle = Some(jh.abort_handle());
+            } else {
+                // Task was cancelled before abort_handle was stored; abort immediately so it never leaks.
+                jh.abort();
+            }
+        }
+        self.bump_task_state();
+        Ok(snap)
+    }
+
+    pub async fn task_result(&self, id: &str) -> Result<McpTaskSnapshot> {
+        let entry = self
+            .tasks
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown MCP task id '{id}'"))?;
+        let mut g = entry.lock().await;
+        if g.is_done() {
+            g.bg_notified = true;
+        }
+        Ok(g.snap.clone())
+    }
+
+    pub async fn cancel_task(&self, id: &str) -> Result<McpTaskSnapshot> {
+        let entry = self
+            .tasks
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown MCP task id '{id}'"))?;
+        let snap = {
+            let mut g = entry.lock().await;
+            if !g.is_done() {
+                if let Some(ah) = g.abort_handle.take() {
+                    ah.abort();
+                }
+                g.snap.status = McpTaskStatus::Cancelled;
+                g.snap.finished_at = Some(Utc::now());
+                g.snap.error = Some("cancelled".to_string());
+                g.bg_notified = true;
+            }
+            g.snap.clone()
+        };
+        self.bump_task_state();
+        Ok(snap)
+    }
+
+    pub async fn list_tasks(&self) -> Vec<McpTaskSnapshot> {
+        let entries: Vec<Arc<Mutex<McpTaskEntry>>> =
+            self.tasks.read().await.values().cloned().collect();
+        let mut out = Vec::with_capacity(entries.len());
+        for e in entries {
+            out.push(e.lock().await.snap.clone());
+        }
+        out.sort_by_key(|s| s.started_at);
+        out
+    }
+
+    pub async fn snapshot_many_tasks(&self, ids: &[String]) -> Vec<McpTaskSnapshot> {
+        self.snapshot_many_tasks_opts(ids, true).await
+    }
+
+    pub async fn snapshot_many_tasks_opts(
+        &self,
+        ids: &[String],
+        mark_notified: bool,
+    ) -> Vec<McpTaskSnapshot> {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let entry = self.tasks.read().await.get(id).cloned();
+            if let Some(entry) = entry {
+                let mut g = entry.lock().await;
+                if mark_notified && g.is_done() {
+                    g.bg_notified = true;
+                }
+                out.push(g.snap.clone());
+            }
+        }
+        out
+    }
+
+    pub async fn drain_newly_finished_notices(&self) -> Vec<String> {
+        let entries: Vec<Arc<Mutex<McpTaskEntry>>> =
+            self.tasks.read().await.values().cloned().collect();
+        let mut finished: Vec<(DateTime<Utc>, String)> = Vec::new();
+        for e in entries {
+            let mut g = e.lock().await;
+            if g.is_done() && !g.bg_notified {
+                g.bg_notified = true;
+                let elapsed = g
+                    .snap
+                    .finished_at
+                    .map(|f| (f - g.snap.started_at).num_milliseconds().max(0) as f64 / 1000.0)
+                    .unwrap_or(0.0);
+                let label = match &g.snap.status {
+                    McpTaskStatus::Completed => format!(
+                        "{} completed({}.{}, {:.1}s)",
+                        g.snap.id, g.snap.server, g.snap.tool, elapsed
+                    ),
+                    McpTaskStatus::Failed { .. } => format!(
+                        "{} failed({}.{}, {:.1}s)",
+                        g.snap.id, g.snap.server, g.snap.tool, elapsed
+                    ),
+                    McpTaskStatus::Cancelled => {
+                        format!("{} cancelled({}.{})", g.snap.id, g.snap.server, g.snap.tool)
+                    }
+                    McpTaskStatus::Running => continue,
+                };
+                finished.push((g.snap.finished_at.unwrap_or(g.snap.started_at), label));
+            }
+        }
+        finished.sort_by_key(|(ts, _)| *ts);
+        finished.into_iter().map(|(_, s)| s).collect()
+    }
+
+    pub async fn cancel_all_tasks(&self) {
+        let entries: Vec<Arc<Mutex<McpTaskEntry>>> =
+            self.tasks.read().await.values().cloned().collect();
+        for e in entries {
+            let mut g = e.lock().await;
+            if !g.is_done() {
+                if let Some(ah) = g.abort_handle.take() {
+                    ah.abort();
+                }
+                g.snap.status = McpTaskStatus::Cancelled;
+                g.snap.finished_at = Some(Utc::now());
+                g.bg_notified = true;
+            }
+        }
+        self.bump_task_state();
     }
 
     pub async fn call_tool(&self, server: &str, tool: &str, arguments: Value) -> Result<Value> {
         let srv = self.ensure_connected(server).await?;
         let resolved_tool = self.resolve_tool_name(&srv, tool);
+        self.invoke_resolved_tool(&srv, resolved_tool, arguments).await
+    }
+
+    pub async fn call_tool_checked(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: Value,
+        workspace: &crate::workspace::WorkspaceFs,
+    ) -> Result<Value> {
+        // Check policy on canonical server BEFORE connecting, and again on resolved canonical
+        // tool name BEFORE executing `tools/call` so aliases can never bypass PolicyEngine!
+        let canonical_server = self.resolve_canonical_name(server).await?;
+        workspace.check_policy(&crate::workspace::PolicyAction::CallMcp {
+            server: canonical_server.clone(),
+            tool: tool.to_string(),
+        })?;
+        let srv = self.ensure_connected(&canonical_server).await?;
+        let resolved_tool = self.resolve_tool_name(&srv, tool);
+        if resolved_tool != tool {
+            workspace.check_policy(&crate::workspace::PolicyAction::CallMcp {
+                server: srv.name.clone(),
+                tool: resolved_tool.to_string(),
+            })?;
+        }
+        self.invoke_resolved_tool(&srv, resolved_tool, arguments).await
+    }
+
+    async fn invoke_resolved_tool(
+        &self,
+        srv: &ConnectedMcpServer,
+        resolved_tool: &str,
+        arguments: Value,
+    ) -> Result<Value> {
         let result = match srv
             .transport
             .rpc(
@@ -1245,62 +1678,108 @@ impl McpManager {
         match method {
             "mcp.servers" => Ok(serde_json::to_value(self.servers_summary().await)?),
             "mcp.list" => {
-                let server = params.get("server").and_then(|v| v.as_str());
-                let summary: Vec<Value> = self
-                    .list_tools(server)
-                    .await?
-                    .into_iter()
-                    .map(|t| {
-                        json!({
-                            "server": t.server,
-                            "name": t.name,
-                            "description": t.description
-                        })
-                    })
-                    .collect();
-                Ok(Value::Array(summary))
+                let server = params
+                    .get("server")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                let query = params
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                match (server, query) {
+                    (Some(srv), q) => Ok(Value::Array(self.list_tools_filtered(srv, q).await?)),
+                    (None, Some(_)) => bail!(
+                        "mcp.list(query=...) requires 'server' so discovery stays lazy; call mcp.servers() first"
+                    ),
+                    (None, None) => {
+                        // Never trigger eager `ensure_all_connected()` when `server` is omitted;
+                        // return lightweight configured server summaries so discovery stays lazy.
+                        Ok(serde_json::to_value(self.servers_summary().await)?)
+                    }
+                }
             }
             "mcp.help" => {
                 let server = params
                     .get("server")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| anyhow::anyhow!("mcp.help requires 'server'"))?;
                 let tool = params.get("tool").and_then(|v| v.as_str());
-                Ok(serde_json::to_value(self.help(server, tool).await?)?)
+                let query = params.get("query").and_then(|v| v.as_str());
+                Ok(serde_json::to_value(self.help(server, tool, query).await?)?)
             }
             "mcp.call" => {
                 let server = params
                     .get("server")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| anyhow::anyhow!("mcp.call requires 'server'"))?;
                 let tool = params
                     .get("tool")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| anyhow::anyhow!("mcp.call requires 'tool'"))?;
                 let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                workspace.check_policy(&crate::workspace::PolicyAction::CallMcp {
-                    server: server.to_string(),
-                    tool: tool.to_string(),
-                })?;
-                self.call_tool(server, tool, arguments).await
+                self.call_tool_checked(server, tool, arguments, workspace)
+                    .await
             }
+            "mcp.spawn" => {
+                let server = params
+                    .get("server")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("mcp.spawn requires 'server'"))?;
+                let tool = params
+                    .get("tool")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("mcp.spawn requires 'tool'"))?;
+                let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let snap = self.spawn_tool(server, tool, arguments, workspace).await?;
+                Ok(serde_json::to_value(snap)?)
+            }
+            "mcp.result" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("mcp.result requires 'id'"))?;
+                Ok(serde_json::to_value(self.task_result(id).await?)?)
+            }
+            "mcp.cancel" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("mcp.cancel requires 'id'"))?;
+                Ok(serde_json::to_value(self.cancel_task(id).await?)?)
+            }
+            "mcp.tasks" => Ok(serde_json::to_value(self.list_tasks().await)?),
             "mcp.resources" => {
-                let server = params.get("server").and_then(|v| v.as_str());
+                let server = params
+                    .get("server")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
                 Ok(serde_json::to_value(self.list_resources(server).await?)?)
             }
             "mcp.read_resource" => {
                 let server = params
                     .get("server")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| anyhow::anyhow!("mcp.read_resource requires 'server'"))?;
                 let uri = params
                     .get("uri")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| anyhow::anyhow!("mcp.read_resource requires 'uri'"))?;
                 self.read_resource(server, uri).await
             }
             "mcp.prompts" => {
-                let server = params.get("server").and_then(|v| v.as_str());
+                let server = params
+                    .get("server")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
                 Ok(serde_json::to_value(self.list_prompts(server).await?)?)
             }
             "mcp.get_prompt" => {
@@ -1365,6 +1844,81 @@ fn unwrap_tool_result(result: Value) -> Value {
         }
     }
     result
+}
+
+struct ToolMatcher {
+    regex: Option<Regex>,
+    needle_lc: String,
+}
+
+impl ToolMatcher {
+    fn new(query: &str) -> Self {
+        let trimmed = query.trim();
+        let regex = Regex::new(&format!("(?i){trimmed}")).ok();
+        Self {
+            regex,
+            needle_lc: trimmed.to_ascii_lowercase(),
+        }
+    }
+
+    fn matches(&self, tool: &McpToolInfo) -> bool {
+        if let Some(re) = &self.regex {
+            re.is_match(&tool.name) || re.is_match(&tool.description)
+        } else {
+            tool.name.to_ascii_lowercase().contains(&self.needle_lc)
+                || tool.description.to_ascii_lowercase().contains(&self.needle_lc)
+        }
+    }
+}
+
+fn compact_tool_summary(tool: McpToolInfo) -> Value {
+    let required: HashSet<String> = tool
+        .input_schema
+        .get("required")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut req_params: Vec<String> = Vec::new();
+    let mut opt_params: Vec<String> = Vec::new();
+    if let Some(props) = tool.input_schema.get("properties").and_then(|v| v.as_object()) {
+        for key in props.keys() {
+            if required.contains(key) {
+                req_params.push(key.clone());
+            } else {
+                opt_params.push(format!("{key}?"));
+            }
+        }
+    }
+    req_params.sort();
+    opt_params.sort();
+    req_params.extend(opt_params);
+
+    let first_line = tool
+        .description
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let desc: String = if first_line.chars().count() > MAX_COMPACT_DESC_CHARS {
+        let truncated: String = first_line
+            .chars()
+            .take(MAX_COMPACT_DESC_CHARS.saturating_sub(1))
+            .collect();
+        format!("{truncated}…")
+    } else {
+        first_line.to_string()
+    };
+
+    json!({
+        "name": tool.name,
+        "params": req_params,
+        "description": desc,
+    })
 }
 
 fn is_valid_env_name(name: &str) -> bool {

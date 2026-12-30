@@ -455,6 +455,29 @@ impl SeffleDaemon {
                 self.manager.steer(session_id, text).await?;
                 Ok(json!({ "queued": true }))
             }
+            "job/list" => {
+                let session_id = params
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing session_id"))?;
+                let jobs = self.manager.list_jobs(session_id).await?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "jobs": jobs
+                }))
+            }
+            "job/kill" => {
+                let session_id = params
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing session_id"))?;
+                let job_id = params
+                    .get("job_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing job_id"))?;
+                let snap = self.manager.kill_job(session_id, job_id).await?;
+                Ok(serde_json::to_value(snap)?)
+            }
             "subagent/list" => {
                 let session_id = params
                     .get("session_id")

@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock, mpsc, watch};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
 use tokio::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +87,7 @@ struct SubagentEntry {
     cancel_tx: Option<watch::Sender<bool>>,
     steer: SteerQueue,
     usage_rolled_up: bool,
+    bg_notified: bool,
 }
 
 impl SubagentEntry {
@@ -112,6 +113,7 @@ pub struct SubagentSupervisor {
     depth: usize,
     entries: Arc<RwLock<HashMap<String, Arc<Mutex<SubagentEntry>>>>>,
     state_tx: Arc<watch::Sender<u64>>,
+    lifecycle_tx: Arc<RwLock<Option<broadcast::Sender<AgentEvent>>>>,
     parent_event_tx: Arc<RwLock<Option<mpsc::UnboundedSender<AgentEvent>>>>,
     counter: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -142,9 +144,14 @@ impl SubagentSupervisor {
             depth,
             entries: Arc::new(RwLock::new(HashMap::new())),
             state_tx: Arc::new(state_tx),
+            lifecycle_tx: Arc::new(RwLock::new(None)),
             parent_event_tx: Arc::new(RwLock::new(None)),
             counter: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
         }
+    }
+
+    pub async fn set_lifecycle_tx(&self, tx: broadcast::Sender<AgentEvent>) {
+        *self.lifecycle_tx.write().await = Some(tx);
     }
 
     pub async fn set_event_tx(&self, tx: Option<mpsc::UnboundedSender<AgentEvent>>) {
@@ -152,12 +159,16 @@ impl SubagentSupervisor {
     }
 
     async fn emit_event(&self, kind: SubagentEventKind, snapshot: SubagentSnapshot) {
+        let ev = AgentEvent::SubagentEvent {
+            parent_session_id: self.parent_session_id.clone(),
+            kind,
+            snapshot,
+        };
+        if let Some(ltx) = self.lifecycle_tx.read().await.as_ref() {
+            let _ = ltx.send(ev.clone());
+        }
         if let Some(tx) = self.parent_event_tx.read().await.as_ref() {
-            let _ = tx.send(AgentEvent::SubagentEvent {
-                parent_session_id: self.parent_session_id.clone(),
-                kind,
-                snapshot,
-            });
+            let _ = tx.send(ev);
         }
     }
 
@@ -264,13 +275,19 @@ impl SubagentSupervisor {
             cancel_tx: Some(cancel_tx),
             steer: child_steer.clone(),
             usage_rolled_up: false,
+            bg_notified: false,
         }));
-        self.entries.write().await.insert(id.clone(), entry.clone());
+        // Emit `Started` BEFORE inserting into `self.entries` so concurrent `steer_child` /
+        // completion events can NEVER be queued ahead of `Started`!
         self.emit_event(SubagentEventKind::Started, snap.clone()).await;
+        self.entries.write().await.insert(id.clone(), entry.clone());
 
         let model = self.model.clone();
-        let mcp = self.mcp.clone();
+        // Share the lazy MCP server pool with the child while isolating async `mcp.spawn` tasks so
+        // child shutdown NEVER cancels parent/sibling MCP tasks or steals their `[seffle:bg_done]`.
+        let mcp = self.mcp.with_isolated_tasks();
         let state_tx = self.state_tx.clone();
+        let lifecycle_tx = self.lifecycle_tx.clone();
         let parent_event_tx = self.parent_event_tx.clone();
         let parent_sid = self.parent_session_id.clone();
         let child_depth = self.depth + 1;
@@ -308,7 +325,12 @@ impl SubagentSupervisor {
             }
             .await;
 
-            let (ev_kind, final_snap) = {
+            // Snapshot channels BEFORE locking `entry`, then send the terminal `SubagentEvent`
+            // synchronously WHILE holding `entry.lock()` BEFORE releasing `entry` and bumping
+            // `state_tx` so `wait()`/`cancel()`/`flush_session_watcher()` NEVER outrun completion!
+            let ltx = lifecycle_tx.read().await.clone();
+            let ptx = parent_event_tx.read().await.clone();
+            {
                 let mut guard = entry.lock().await;
                 guard.snap.finished_at = Some(Utc::now());
                 guard.cancel_tx = None;
@@ -335,14 +357,17 @@ impl SubagentSupervisor {
                         SubagentEventKind::Failed
                     }
                 };
-                (kind, guard.snap.clone())
-            };
-            if let Some(tx) = parent_event_tx.read().await.as_ref() {
-                let _ = tx.send(AgentEvent::SubagentEvent {
+                let ev = AgentEvent::SubagentEvent {
                     parent_session_id: parent_sid,
-                    kind: ev_kind,
-                    snapshot: final_snap,
-                });
+                    kind,
+                    snapshot: guard.snap.clone(),
+                };
+                if let Some(tx) = ltx.as_ref() {
+                    let _ = tx.send(ev.clone());
+                }
+                if let Some(tx) = ptx.as_ref() {
+                    let _ = tx.send(ev);
+                }
             }
             let next = *state_tx.borrow() + 1;
             // Use `send_replace` so state transitions are never dropped when 0 receivers exist!
@@ -390,13 +415,75 @@ impl SubagentSupervisor {
     }
 
     pub async fn snapshot_many(&self, ids: &[String]) -> Vec<SubagentSnapshot> {
+        self.snapshot_many_opts(ids, false).await
+    }
+
+    pub async fn snapshot_many_opts(
+        &self,
+        ids: &[String],
+        mark_notified: bool,
+    ) -> Vec<SubagentSnapshot> {
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Ok(s) = self.status(id).await {
-                out.push(s);
+            let entry = self.entries.read().await.get(id).cloned();
+            if let Some(entry) = entry {
+                let mut g = entry.lock().await;
+                if mark_notified && g.is_done() {
+                    g.bg_notified = true;
+                }
+                out.push(g.snap.clone());
             }
         }
         out
+    }
+
+    pub async fn active_snapshots(&self) -> Vec<SubagentSnapshot> {
+        let vals: Vec<Arc<Mutex<SubagentEntry>>> =
+            self.entries.read().await.values().cloned().collect();
+        let mut out = Vec::new();
+        for e in vals {
+            let g = e.lock().await;
+            if !g.is_done() {
+                out.push(g.snap.clone());
+            }
+        }
+        out.sort_by_key(|s| s.started_at);
+        out
+    }
+
+    pub async fn mark_notified(&self, ids: &[String]) {
+        for id in ids {
+            let entry = self.entries.read().await.get(id).cloned();
+            if let Some(entry) = entry {
+                let mut g = entry.lock().await;
+                if g.is_done() {
+                    g.bg_notified = true;
+                }
+            }
+        }
+    }
+
+    pub async fn drain_newly_finished_notices(&self) -> Vec<String> {
+        let vals: Vec<Arc<Mutex<SubagentEntry>>> =
+            self.entries.read().await.values().cloned().collect();
+        let mut finished: Vec<(DateTime<Utc>, String)> = Vec::new();
+        for e in vals {
+            let mut g = e.lock().await;
+            if g.is_done() && !g.bg_notified {
+                g.bg_notified = true;
+                let label = match &g.snap.status {
+                    SubagentStatus::Completed { .. } => {
+                        format!("{} completed({} steps)", g.snap.id, g.snap.steps)
+                    }
+                    SubagentStatus::Failed { .. } => format!("{} failed", g.snap.id),
+                    SubagentStatus::Cancelled => format!("{} cancelled", g.snap.id),
+                    SubagentStatus::Running => continue,
+                };
+                finished.push((g.snap.finished_at.unwrap_or(g.snap.started_at), label));
+            }
+        }
+        finished.sort_by_key(|(ts, _)| *ts);
+        finished.into_iter().map(|(_, s)| s).collect()
     }
 
     pub async fn cancel_child(&self, id: &str) -> SubagentControlResult {
@@ -444,9 +531,28 @@ impl SubagentSupervisor {
                 snapshot: None,
             };
         };
+        let ltx = self.lifecycle_tx.read().await.clone();
+        let ptx = self.parent_event_tx.read().await.clone();
         let (steer_queue, snap, done) = {
             let guard = entry.lock().await;
-            (guard.steer.clone(), guard.snap.clone(), guard.is_done())
+            let done = guard.is_done();
+            let snap = guard.snap.clone();
+            if !done {
+                // Emit `Steered` synchronously while holding `entry.lock()` so it can never race
+                // after a concurrent `Completed`/`Failed`/`Cancelled` terminal event!
+                let ev = AgentEvent::SubagentEvent {
+                    parent_session_id: self.parent_session_id.clone(),
+                    kind: SubagentEventKind::Steered,
+                    snapshot: snap.clone(),
+                };
+                if let Some(tx) = ltx.as_ref() {
+                    let _ = tx.send(ev.clone());
+                }
+                if let Some(tx) = ptx.as_ref() {
+                    let _ = tx.send(ev);
+                }
+            }
+            (guard.steer.clone(), snap, done)
         };
         if done {
             return SubagentControlResult {
@@ -456,7 +562,6 @@ impl SubagentSupervisor {
             };
         }
         steer_queue.push(text).await;
-        self.emit_event(SubagentEventKind::Steered, snap.clone()).await;
         SubagentControlResult {
             outcome: SubagentControlOutcome::Applied,
             message: format!("queued steering for subagent '{id}'"),

@@ -154,8 +154,14 @@ agent_wait() { "$SEFFLE_BIN" _bridge-call agents.wait --arg agent_id="$1"; }
 agent_yield() { "$SEFFLE_BIN" _bridge-call agents.yield_until --arg agent_id="$1"; }
 wait_any() { local p="${1:-}"; [ -z "$p" ] && p='{}'; seffle_call wait.wait "$p"; }
 yield_any() { local p="${1:-}"; [ -z "$p" ] && p='{}'; seffle_call wait.yield_until "$p"; }
-mcp_list() { seffle_call mcp.list '{}'; }
-mcp_call() { local a="${3:-}"; [ -z "$a" ] && a='{}'; "$SEFFLE_BIN" _bridge-call mcp.call --arg server="$1" --arg tool="$2" --arg arguments="$a"; }
+mcp_servers() { seffle_call mcp.servers '{}'; }
+mcp_list() { "$SEFFLE_BIN" _bridge-call mcp.list --arg server="${1:-}" --arg query="${2:-}"; }
+mcp_help() { "$SEFFLE_BIN" _bridge-call mcp.help --arg server="${1:-}" --arg tool="${2:-}" --arg query="${3:-}"; }
+mcp_call() { local a="${3:-}"; [ -z "$a" ] && a='{}'; "$SEFFLE_BIN" _bridge-call mcp.call --arg server="${1:-}" --arg tool="${2:-}" --arg arguments="$a"; }
+mcp_spawn() { local a="${3:-}"; [ -z "$a" ] && a='{}'; "$SEFFLE_BIN" _bridge-call mcp.spawn --arg server="${1:-}" --arg tool="${2:-}" --arg arguments="$a"; }
+mcp_result() { "$SEFFLE_BIN" _bridge-call mcp.result --arg id="${1:-}"; }
+mcp_cancel() { "$SEFFLE_BIN" _bridge-call mcp.cancel --arg id="${1:-}"; }
+mcp_tasks() { seffle_call mcp.tasks '{}'; }
 "#;
     stdin.write_all(preamble.as_bytes()).await?;
     stdin.flush().await?;

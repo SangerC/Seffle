@@ -60,10 +60,20 @@ function hostCall(method, params = {}) {
   });
 }
 
+function extractOneId(x) {
+  if (x == null) return null;
+  if (typeof x === "object") {
+    const id = x.id ?? x.job_id ?? null;
+    return id == null ? null : String(id);
+  }
+  const s = String(x);
+  return s.length > 0 ? s : null;
+}
+
 function extractIds(items) {
   if (items == null) return [];
-  if (Array.isArray(items)) return items.map((x) => x?.id ?? x?.job_id ?? String(x)).filter(Boolean);
-  const v = items?.id ?? items?.job_id ?? String(items);
+  if (Array.isArray(items)) return items.map(extractOneId).filter(Boolean);
+  const v = extractOneId(items);
   return v ? [v] : [];
 }
 
@@ -117,6 +127,7 @@ const wait = (opts = {}) =>
   hostCall("wait.wait", {
     job_ids: extractIds(opts.jobs ?? opts.job_ids),
     agent_ids: extractIds(opts.agents ?? opts.agent_ids),
+    mcp_ids: extractIds(opts.mcp ?? opts.mcp_ids),
     until_regex: opts.until ?? opts.until_regex ?? null,
     wait_all: Boolean(opts.wait_all),
     timeout_ms: opts.timeout_ms ?? 30000,
@@ -126,6 +137,7 @@ const yield_until = (opts = {}) =>
   hostCall("wait.yield_until", {
     job_ids: extractIds(opts.jobs ?? opts.job_ids),
     agent_ids: extractIds(opts.agents ?? opts.agent_ids),
+    mcp_ids: extractIds(opts.mcp ?? opts.mcp_ids),
     until_regex: opts.until ?? opts.until_regex ?? null,
     wait_all: Boolean(opts.wait_all),
     timeout_ms: opts.timeout_ms ?? 300000,
@@ -194,9 +206,25 @@ const agentsApi = {
 const mcpApi = new Proxy(
   {
     servers: () => hostCall("mcp.servers"),
-    list: (server = null) => hostCall("mcp.list", server ? { server } : {}),
-    help: (server, tool = null) => hostCall("mcp.help", { server, tool }),
+    list: (server = null, query = null) => {
+      const p = {};
+      if (server != null) p.server = server;
+      if (query != null) p.query = query;
+      return hostCall("mcp.list", p);
+    },
+    help: (server, tool = null, query = null) => {
+      const p = { server, tool };
+      if (query != null) p.query = query;
+      return hostCall("mcp.help", p);
+    },
     call: (server, tool, args = {}) => hostCall("mcp.call", { server, tool, arguments: args }),
+    spawn: async (server, tool, args = {}) => {
+      const res = await hostCall("mcp.spawn", { server, tool, arguments: args });
+      return res && typeof res === "object" && "id" in res ? res.id : String(res);
+    },
+    result: (task_id) => hostCall("mcp.result", { id: extractIds(task_id)[0] }),
+    cancel: (task_id) => hostCall("mcp.cancel", { id: extractIds(task_id)[0] }),
+    tasks: () => hostCall("mcp.tasks"),
     resources: (server = null) => hostCall("mcp.resources", server ? { server } : {}),
     read_resource: (server, uri) => hostCall("mcp.read_resource", { server, uri }),
     prompts: (server = null) => hostCall("mcp.prompts", server ? { server } : {}),

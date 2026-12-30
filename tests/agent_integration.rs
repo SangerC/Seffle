@@ -1253,3 +1253,734 @@ async fn only_passed_exports_structured_review_controls_and_discards_false_passe
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn trajectory_includes_the_final_model_request_and_backfills_compaction() {
+    for limit in [2, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("trajectory.jsonl");
+        let config = SeffleConfig {
+            cwd: dir.path().to_owned(),
+            journal_dir: None,
+            trajectory_path: Some(log.clone()),
+            max_steps_per_turn: limit,
+            ..Default::default()
+        };
+        let model = ScriptedModel::new(vec![
+            ScriptedModel::repl_turn("one", "ctx.compact('short summary')\nprint(7)"),
+            ScriptedModel::final_turn("DONE"),
+        ]);
+        let mut session = AgentSession::create(config, Arc::new(model)).await.unwrap();
+        let summary = session.run_prompt("One cell", None).await.unwrap();
+        session.shutdown().await;
+
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let total: u64 = rows
+            .iter()
+            .map(|r| r["usage"]["total_tokens"].as_u64().unwrap())
+            .sum();
+        assert_eq!(summary.assistant_text, "DONE");
+        assert_eq!(total, summary.turn_usage.total_tokens as u64);
+        assert_eq!(rows.len(), summary.timing.llm_requests);
+        assert_eq!(summary.compaction_events.len(), 1);
+        assert!(
+            summary.compaction_events[0].next_request_input_tokens.is_some(),
+            "compaction on last tool step must backfill next_request_input_tokens on step_cap_summary"
+        );
+        if limit == 1 {
+            assert_eq!(summary.stop_reason, StopReason::MaxSteps);
+            assert_eq!(rows.last().unwrap()["step_cap_summary"], json!(true));
+        } else {
+            assert_eq!(summary.stop_reason, StopReason::EndTurn);
+        }
+    }
+}
+
+#[tokio::test]
+async fn step_budget_warns_late_and_resets_across_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new(vec![
+        // Turn 1 (limit=5): step 0 -> 4 remaining (warn 4), step 1 -> 3 (no warn),
+        // step 2 -> 2 (no warn), step 3 -> 1 remaining (warn 1), step 4 -> final answer.
+        ScriptedModel::repl_turn("c0", "print('s0')"),
+        ScriptedModel::repl_turn("c1", "print('s1')"),
+        ScriptedModel::repl_turn("c2", "print('s2')"),
+        ScriptedModel::repl_turn("c3", "print('s3')"),
+        ScriptedModel::final_turn("TURN1_OK"),
+        // Turn 2 (limit=5): fresh step 0 -> 4 remaining again!
+        ScriptedModel::repl_turn("t2_0", "print('t2')"),
+        ScriptedModel::final_turn("TURN2_OK"),
+    ]));
+    let cfg = SeffleConfig {
+        cwd: dir.path().to_path_buf(),
+        journal_dir: None,
+        max_steps_per_turn: 5,
+        ..Default::default()
+    };
+    let mut session = AgentSession::create(cfg, model.clone()).await.unwrap();
+    let s1 = session.run_prompt("turn 1", None).await.unwrap();
+    assert_eq!(s1.assistant_text, "TURN1_OK");
+    let s2 = session.run_prompt("turn 2", None).await.unwrap();
+    assert_eq!(s2.assistant_text, "TURN2_OK");
+    session.shutdown().await;
+
+    let seen = model.seen_inputs.lock().unwrap();
+    let last_tool_out = |req_idx: usize| -> String {
+        seen[req_idx]
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                ContextItem::ToolResult { output, .. } => Some(output.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    assert!(last_tool_out(1).contains("[seffle:step_budget] 4 tool steps remaining"));
+    assert!(!last_tool_out(2).contains("[seffle:step_budget]"));
+    assert!(!last_tool_out(3).contains("[seffle:step_budget]"));
+    assert!(last_tool_out(4).contains("[seffle:step_budget] 1 tool step remaining"));
+    // Second turn starts fresh at 4 remaining.
+    assert!(last_tool_out(6).contains("[seffle:step_budget] 4 tool steps remaining"));
+}
+
+#[tokio::test]
+async fn python_structural_summary_bounds_large_values_and_preserves_generators() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = SeffleConfig {
+        cwd: dir.path().to_path_buf(),
+        journal_dir: None,
+        ..Default::default()
+    };
+    let model = Arc::new(ScriptedModel::new(vec![ScriptedModel::final_turn("unused")]));
+    let mut session = AgentSession::create(cfg, model).await.unwrap();
+
+    // Large list of dicts with 10k-char strings -> compact structural summary, raw object preserved in `_`.
+    let r1 = session
+        .eval_direct(
+            "[{'id': i, 'details': 'x' * 10000} for i in range(500)]",
+            Some(10_000),
+        )
+        .await
+        .unwrap();
+    assert!(r1.error.is_none(), "{:?}", r1.error);
+    let val1 = r1.value.unwrap_or_default();
+    assert!(val1.contains("list(len=500)"), "got: {val1}");
+    assert!(val1.contains("(+495 more)"), "got: {val1}");
+    assert!(val1.len() < 2500, "summary should be compact, got {} chars", val1.len());
+
+    // Raw `_` must remain completely unmodified.
+    let r2 = session
+        .eval_direct("(len(_), len(_[499]['details']), _[499]['id'])", Some(10_000))
+        .await
+        .unwrap();
+    assert_eq!(r2.value.as_deref(), Some("(500, 10000, 499)"));
+
+    // Generators / iterators must NOT be consumed by expression formatting!
+    let r3 = session
+        .eval_direct("g = (i for i in range(5))\ng", Some(10_000))
+        .await
+        .unwrap();
+    assert!(r3.value.as_deref().unwrap_or("").contains("generator object"));
+    let r4 = session.eval_direct("list(g)", Some(10_000)).await.unwrap();
+    assert_eq!(r4.value.as_deref(), Some("[0, 1, 2, 3, 4]"));
+
+    // Self-referential list must not cause infinite recursion.
+    let r5 = session
+        .eval_direct("cyc = [1] * 20\ncyc.append(cyc)\ncyc", Some(10_000))
+        .await
+        .unwrap();
+    assert!(r5.error.is_none(), "{:?}", r5.error);
+    assert!(r5.value.unwrap_or_default().contains("<circular list>"));
+
+    // Raising `__repr__` inside a large container must NOT fail the cell; nested empty set renders `set()`;
+    // depth >= 3 dict with huge string key stays strictly bounded.
+    let r6 = session
+        .eval_direct(
+            "class BadRepr:\n    def __repr__(self):\n        raise RuntimeError('boom')\n\
+             [BadRepr(), set(), {'a': {'b': {'c': {'k' * 50000: 1}}}}] + list(range(20))",
+            Some(10_000),
+        )
+        .await
+        .unwrap();
+    assert!(r6.error.is_none(), "BadRepr should not error cell: {:?}", r6.error);
+    let val6 = r6.value.unwrap_or_default();
+    assert!(val6.contains("<unreprable BadRepr: RuntimeError>"), "got: {val6}");
+    assert!(val6.contains("set()"), "nested empty set must not render as {{}}: {val6}");
+    assert!(val6.len() < 2500, "depth>=3 huge dict key must be capped: len={}", val6.len());
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn cell_telemetry_and_passive_bg_done_footers_work_without_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new(vec![
+        // Step 0: spawn a fast background job AND print huge output to trigger truncation telemetry.
+        ScriptedModel::repl_turn(
+            "c0",
+            "j = jobs.spawn('sleep 0.05 && echo BG_DONE_OK')\nprint('A' * 15000)",
+        ),
+        // Step 1: foreground cell after job completes -> should carry `[seffle:bg_done]`.
+        ScriptedModel::repl_turn("c1", "import time; time.sleep(0.25)\nprint('FG1')"),
+        // Step 2: next foreground cell -> NO duplicate `[seffle:bg_done]`.
+        ScriptedModel::repl_turn("c2", "print('FG2')"),
+        // Step 3: spawn another job AND stage yield_until in same cell -> skip bg_done footer.
+        ScriptedModel::repl_turn(
+            "c3",
+            "j2 = jobs.spawn('echo QUICK')\nimport time; time.sleep(0.1)\nyield_until(jobs=j2)",
+        ),
+        ScriptedModel::final_turn("ALL_DONE"),
+    ]));
+    let cfg = SeffleConfig {
+        cwd: dir.path().to_path_buf(),
+        journal_dir: None,
+        max_output_chars: 2000,
+        ..Default::default()
+    };
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut session = AgentSession::create(cfg, model.clone()).await.unwrap();
+    let summary = session.run_prompt("Test bg_done and telemetry", Some(ev_tx)).await.unwrap();
+    session.shutdown().await;
+    assert_eq!(summary.assistant_text, "ALL_DONE");
+
+    let mut repl_finished_updates = Vec::new();
+    let saw_delta = std::sync::atomic::AtomicBool::new(false);
+    while let Ok(ev) = ev_rx.try_recv() {
+        if matches!(ev, AgentEvent::ReplFinished { .. }) {
+            if let Some(u) = seffle::server::acp::agent_event_to_acp_update(
+                ev,
+                ReplMode::Python,
+                &saw_delta,
+            ) {
+                repl_finished_updates.push(u);
+            }
+        }
+    }
+    assert!(repl_finished_updates.len() >= 2);
+    let t0 = &repl_finished_updates[0]["_meta"]["seffle"]["telemetry"];
+    assert_eq!(t0["wasTruncated"], json!(true));
+    assert!(t0["rawOutputBytes"].as_u64().unwrap() >= 15000);
+    assert!(t0["sentOutputBytes"].as_u64().unwrap() < 3000);
+    assert!(t0["summary"].as_str().unwrap().contains("truncated"));
+    let t2 = &repl_finished_updates[2]["_meta"]["seffle"]["telemetry"];
+    assert_eq!(t2["wasTruncated"], json!(false));
+
+    let seen = model.seen_inputs.lock().unwrap();
+    let tool_out = |req_idx: usize| -> String {
+        seen[req_idx]
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                ContextItem::ToolResult { output, .. } => Some(output.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    // Step 1's ToolResult (seen in request 2) gets `[seffle:bg_done]` for `job_1`.
+    assert!(
+        tool_out(2).contains("[seffle:bg_done] job_1 exited(0,"),
+        "expected passive bg_done footer in req 2: {}",
+        tool_out(2)
+    );
+    // Step 2's ToolResult (seen in request 3) must NOT repeat `job_1`.
+    assert!(
+        !tool_out(3).contains("[seffle:bg_done]"),
+        "bg_done must not duplicate: {}",
+        tool_out(3)
+    );
+    // Step 3 staged `yield_until(jobs=j2)` so its ToolResult (in req 4) must NOT also emit `[seffle:bg_done]`.
+    assert!(
+        !tool_out(4).contains("[seffle:bg_done]"),
+        "bg_done must be skipped when yield_until is staged: {}",
+        tool_out(4)
+    );
+}
+
+#[tokio::test]
+async fn acp_v1_and_v2_report_jobs_waits_subagents_and_cross_turn_exit_cleanly() -> Result<()> {
+    use seffle::server::acp::AcpServer;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    for proto in [1u64, 2u64] {
+        let dir = tempfile::tempdir()?;
+        let model = Arc::new(ScriptedModel::new(vec![
+            // Step 0: fast sync sh() (must NOT emit separate job:<id>), slow timed-out run()
+            // (MUST emit job:<id>!) and explicit jobs.spawn() that outlives turn 1!
+            ScriptedModel::repl_turn(
+                "c0",
+                "r_fast = sh('echo FAST_SYNC')\n\
+                 r_bg = run('sleep 0.35 && echo RUN_BG_OK', timeout=0.05)\n\
+                 j_long = jobs.spawn('sleep 0.45 && echo LONG_STREAM_LINE')\n\
+                 print(r_fast.ok, r_bg.running, j_long['id'])",
+            ),
+            ScriptedModel::final_turn("TURN1_DONE"),
+        ]));
+        let cfg = SeffleConfig {
+            cwd: dir.path().to_path_buf(),
+            journal_dir: None,
+            ..Default::default()
+        };
+        let server = Arc::new(AcpServer::new(cfg, model));
+        let (client_in, server_out) = tokio::io::duplex(256 * 1024);
+        let (server_in, mut client_out) = tokio::io::duplex(256 * 1024);
+        let srv_task = tokio::spawn(async move { server.serve_stream(server_in, server_out).await });
+
+        let mut reader = BufReader::new(client_in).lines();
+        async fn send(
+            w: &mut tokio::io::DuplexStream,
+            v: serde_json::Value,
+        ) -> std::io::Result<()> {
+            let line = format!("{v}\n");
+            w.write_all(line.as_bytes()).await
+        }
+
+        // 1. initialize
+        send(
+            &mut client_out,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":proto}}),
+        )
+        .await?;
+        let init_resp: serde_json::Value =
+            serde_json::from_str(&reader.next_line().await?.unwrap())?;
+        assert_eq!(init_resp["result"]["protocolVersion"], json!(proto));
+
+        // 2. session/new
+        send(
+            &mut client_out,
+            json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":dir.path().display().to_string()}}),
+        )
+        .await?;
+        let sess_resp: serde_json::Value =
+            serde_json::from_str(&reader.next_line().await?.unwrap())?;
+        let sid = sess_resp["result"]["sessionId"].as_str().unwrap().to_string();
+
+        // 3. session/prompt
+        send(
+            &mut client_out,
+            json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":"go"}}),
+        )
+        .await?;
+
+        let mut frames = Vec::new();
+        let mut prompt_done = false;
+        // Collect frames through prompt completion AND wait for both background jobs to exit BETWEEN turns!
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(1200), reader.next_line())
+                .await
+            {
+                Ok(Ok(Some(line))) => {
+                    let v: serde_json::Value = serde_json::from_str(&line)?;
+                    if v.get("id") == Some(&json!(3)) {
+                        prompt_done = true;
+                    }
+                    frames.push(v);
+                    // Check if both background jobs have closed cleanly after turn completion.
+                    let completed_jobs = frames
+                        .iter()
+                        .filter(|f| {
+                            f["method"] == "session/update"
+                                && f["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                                && f["params"]["update"]["toolCallId"]
+                                    .as_str()
+                                    .is_some_and(|id| id.starts_with("job:"))
+                                && f["params"]["update"]["status"] == "completed"
+                        })
+                        .count();
+                    let settled_v2 = proto < 2
+                        || frames.iter().rev().any(|f| {
+                            f["params"]["update"]["sessionUpdate"] == "state_update"
+                                && f["params"]["update"]["state"] == "idle"
+                                && f["params"]["update"]["background"]
+                                    .as_array()
+                                    .is_some_and(|a| a.is_empty())
+                        });
+                    if prompt_done && completed_jobs >= 2 && settled_v2 {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(prompt_done, "prompt did not complete for proto={proto}");
+
+        // Query `_seffle/jobs/list` to verify extension endpoint works.
+        send(
+            &mut client_out,
+            json!({"jsonrpc":"2.0","id":4,"method":"_seffle/jobs/list","params":{"sessionId":sid}}),
+        )
+        .await?;
+        let mut jobs_list_resp = None;
+        while let Ok(Ok(Some(line))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), reader.next_line()).await
+        {
+            let v: serde_json::Value = serde_json::from_str(&line)?;
+            if v.get("id") == Some(&json!(4)) {
+                jobs_list_resp = Some(v);
+                break;
+            }
+            frames.push(v);
+        }
+        assert!(
+            jobs_list_resp.unwrap()["result"]["jobs"]
+                .as_array()
+                .unwrap()
+                .len()
+                >= 2
+        );
+
+        let updates: Vec<&serde_json::Value> = frames
+            .iter()
+            .filter(|f| f["method"] == "session/update")
+            .map(|f| &f["params"]["update"])
+            .collect();
+
+        // Exactly 2 background job `tool_call`s (timed-out `run()` + `jobs.spawn()`), NOT 3!
+        let job_starts: Vec<_> = updates
+            .iter()
+            .filter(|u| {
+                u["sessionUpdate"] == "tool_call"
+                    && u["toolCallId"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("job:"))
+            })
+            .collect();
+        assert_eq!(
+            job_starts.len(),
+            2,
+            "fast sync sh() must not emit a job tool_call; proto={proto}, starts={job_starts:?}"
+        );
+        let job_completes: Vec<_> = updates
+            .iter()
+            .filter(|u| {
+                u["sessionUpdate"] == "tool_call_update"
+                    && u["toolCallId"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("job:"))
+                    && u["status"] == "completed"
+            })
+            .collect();
+        assert_eq!(
+            job_completes.len(),
+            2,
+            "both background jobs must close cleanly between turns; proto={proto}"
+        );
+
+        let v2_frames: Vec<_> = updates
+            .iter()
+            .filter(|u| {
+                matches!(
+                    u["sessionUpdate"].as_str(),
+                    Some("state_update" | "terminal_update" | "terminal_output_chunk")
+                )
+            })
+            .collect();
+        if proto == 1 {
+            assert!(
+                v2_frames.is_empty(),
+                "ACP v1 must receive ZERO v2 frames: {v2_frames:?}"
+            );
+        } else {
+            assert!(
+                updates.iter().any(|u| u["sessionUpdate"] == "state_update" && u["state"] == "running"),
+                "ACP v2 must emit state_update running"
+            );
+            assert!(
+                updates.iter().any(|u| u["sessionUpdate"] == "state_update"
+                    && u["state"] == "idle"
+                    && u["background"].as_array().is_some_and(|a| !a.is_empty())),
+                "ACP v2 must report live background terminals on turn end"
+            );
+            assert!(
+                updates.iter().any(|u| u["sessionUpdate"] == "state_update"
+                    && u["state"] == "idle"
+                    && u["background"].as_array().is_some_and(|a| a.is_empty())),
+                "ACP v2 must refresh background: [] once jobs exit between turns"
+            );
+            assert!(
+                updates.iter().any(|u| u["sessionUpdate"] == "terminal_update"
+                    && u["exitStatus"]["exitCode"] == json!(0)),
+                "ACP v2 must emit terminal_update with exitStatus"
+            );
+            assert!(
+                updates
+                    .iter()
+                    .any(|u| u["sessionUpdate"] == "terminal_output_chunk"
+                        && u["data"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("LONG_STREAM_LINE"))),
+                "ACP v2 must stream terminal_output_chunk"
+            );
+            // Every `terminal_output_chunk` for a terminalId must arrive AFTER `running: true`
+            // and BEFORE `running: false`!
+            let mut term_started = std::collections::HashSet::new();
+            let mut term_closed = std::collections::HashSet::new();
+            for u in &updates {
+                match u["sessionUpdate"].as_str() {
+                    Some("terminal_update") => {
+                        let tid = u["terminalId"].as_str().unwrap().to_string();
+                        if u["running"] == json!(true) {
+                            term_started.insert(tid);
+                        } else {
+                            term_closed.insert(tid);
+                        }
+                    }
+                    Some("terminal_output_chunk") => {
+                        let tid = u["terminalId"].as_str().unwrap();
+                        assert!(
+                            term_started.contains(tid),
+                            "chunk arrived before terminal_update(running: true) for {tid}"
+                        );
+                        assert!(
+                            !term_closed.contains(tid),
+                            "chunk arrived after terminal_update(running: false) for {tid}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            // ACP v2 job completion MUST preserve the embedded `terminal` content block!
+            assert!(
+                job_completes.iter().all(|u| u["content"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|c| c["type"] == "terminal"))),
+                "ACP v2 tool_call_update on job exit must retain terminal block: {job_completes:?}"
+            );
+            // Strict ordering: once final idle with background=[] is emitted, no later `running` frame may appear!
+            let state_updates: Vec<&serde_json::Value> = updates
+                .iter()
+                .copied()
+                .filter(|u| u["sessionUpdate"] == "state_update")
+                .collect();
+            let last_state = state_updates.last().unwrap();
+            assert_eq!(last_state["state"], json!("idle"));
+            assert_eq!(last_state["background"], json!([]));
+        }
+
+        drop(client_out);
+        let _ = srv_task.await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rewind_preserves_bg_done_and_step_budget_and_zero_max_steps_skips_cap_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1. Rewind/compact on step 1 (with max_steps=2 -> 1 step remaining) MUST keep both
+    //    `[seffle:bg_done]` and `[seffle:step_budget]` in the surviving handoff!
+    let model = Arc::new(ScriptedModel::new(vec![
+        ScriptedModel::repl_turn(
+            "c0",
+            "j = jobs.spawn('echo BG_REWIND_OK')\nimport time; time.sleep(0.15)\nctx.compact('checkpointed')",
+        ),
+        ScriptedModel::final_turn("AFTER_REWIND"),
+    ]));
+    let cfg = SeffleConfig {
+        cwd: dir.path().to_path_buf(),
+        journal_dir: None,
+        max_steps_per_turn: 2,
+        ..Default::default()
+    };
+    let mut session = AgentSession::create(cfg.clone(), model.clone()).await.unwrap();
+    let s = session.run_prompt("Compact with bg job", None).await.unwrap();
+    session.shutdown().await;
+    assert_eq!(s.assistant_text, "AFTER_REWIND");
+    let req2_text: String = model.seen_inputs.lock().unwrap()[1]
+        .iter()
+        .filter_map(|item| match item {
+            ContextItem::DeveloperText { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        req2_text.contains("[seffle:bg_done] job_1 exited(0,"),
+        "rewind handoff must preserve [seffle:bg_done]: {req2_text}"
+    );
+    assert!(
+        req2_text.contains("[seffle:step_budget] 1 tool step remaining"),
+        "rewind handoff must preserve [seffle:step_budget]: {req2_text}"
+    );
+
+    // 2. max_steps_per_turn == 0 must NOT invoke step_cap_summary LLM call!
+    let model0 = Arc::new(ScriptedModel::new(vec![ScriptedModel::final_turn("SHOULD_NOT_RUN")]));
+    let mut cfg0 = cfg;
+    cfg0.max_steps_per_turn = 0;
+    let mut sess0 = AgentSession::create(cfg0, model0.clone()).await.unwrap();
+    let s0 = sess0.run_prompt("zero", None).await.unwrap();
+    sess0.shutdown().await;
+    assert_eq!(s0.timing.llm_requests, 0);
+    assert!(model0.seen_inputs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn acp_waits_cancel_subagents_job_kill_and_unknown_session_fail_fast() -> Result<()> {
+    use seffle::server::acp::AcpServer;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempfile::tempdir()?;
+    let model = Arc::new(ScriptedModel::new(vec![
+        // Turn 1: spawn a subagent + a long job (for `_seffle/jobs/kill`) + yield_until on subagent.
+        ScriptedModel::repl_turn(
+            "t1_c0",
+            "j = jobs.spawn('sleep 30')\n\
+             a = agents.spawn('child work')\n\
+             yield_until(agents=a, timeout_ms=5000)",
+        ),
+        // Child subagent reply
+        ScriptedModel::final_turn("SUBAGENT_RESULT"),
+        // Turn 1 final
+        ScriptedModel::final_turn("TURN1_OK"),
+        // Turn 2: stage a second yield_until (must get `wait:2`, NOT collide with `wait:1`!),
+        // then client cancels mid-wait -> `wait:2` must close with `status: "failed"`!
+        ScriptedModel::repl_turn("t2_c0", "yield_until(timeout_ms=30000)"),
+    ]));
+    let cfg = SeffleConfig {
+        cwd: dir.path().to_path_buf(),
+        journal_dir: None,
+        ..Default::default()
+    };
+    let server = Arc::new(AcpServer::new(cfg, model));
+    let (client_in, server_out) = tokio::io::duplex(256 * 1024);
+    let (server_in, mut client_out) = tokio::io::duplex(256 * 1024);
+    let srv_task = tokio::spawn(async move { server.serve_stream(server_in, server_out).await });
+    let mut reader = BufReader::new(client_in).lines();
+
+    async fn send(
+        w: &mut tokio::io::DuplexStream,
+        v: serde_json::Value,
+    ) -> std::io::Result<()> {
+        let line = format!("{v}\n");
+        w.write_all(line.as_bytes()).await
+    }
+
+    // Negotiate v2 (requested 3 -> clamped to 2).
+    send(
+        &mut client_out,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":3}}),
+    )
+    .await?;
+    let init: serde_json::Value = serde_json::from_str(&reader.next_line().await?.unwrap())?;
+    assert_eq!(init["result"]["protocolVersion"], json!(2));
+
+    // Unknown sessionId on session/prompt MUST fail fast with ZERO `state_update` frames!
+    send(
+        &mut client_out,
+        json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"missing_sess","prompt":"hi"}}),
+    )
+    .await?;
+    let err_resp: serde_json::Value = serde_json::from_str(&reader.next_line().await?.unwrap())?;
+    assert_eq!(err_resp["id"], json!(2));
+    assert!(err_resp.get("error").is_some());
+
+    // Create session & run Turn 1.
+    send(
+        &mut client_out,
+        json!({"jsonrpc":"2.0","id":3,"method":"session/new","params":{"cwd":dir.path().display().to_string()}}),
+    )
+    .await?;
+    let sess: serde_json::Value = serde_json::from_str(&reader.next_line().await?.unwrap())?;
+    let sid = sess["result"]["sessionId"].as_str().unwrap().to_string();
+
+    send(
+        &mut client_out,
+        json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":sid,"prompt":"turn 1"}}),
+    )
+    .await?;
+    let mut frames = Vec::new();
+    while let Ok(Ok(Some(line))) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), reader.next_line()).await
+    {
+        let v: serde_json::Value = serde_json::from_str(&line)?;
+        let done = v.get("id") == Some(&json!(4));
+        frames.push(v);
+        if done {
+            break;
+        }
+    }
+
+    // Kill the surviving `sleep 30` job via `_seffle/jobs/kill`.
+    send(
+        &mut client_out,
+        json!({"jsonrpc":"2.0","id":5,"method":"_seffle/jobs/kill","params":{"sessionId":sid,"jobId":"job_1"}}),
+    )
+    .await?;
+    while let Ok(Ok(Some(line))) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), reader.next_line()).await
+    {
+        let v: serde_json::Value = serde_json::from_str(&line)?;
+        let done = v.get("id") == Some(&json!(5));
+        frames.push(v);
+        if done {
+            break;
+        }
+    }
+
+    // Start Turn 2 (parks in `yield_until(timeout_ms=30000)` -> `wait:2`), then send `session/cancel`!
+    send(
+        &mut client_out,
+        json!({"jsonrpc":"2.0","id":6,"method":"session/prompt","params":{"sessionId":sid,"prompt":"turn 2"}}),
+    )
+    .await?;
+    let mut cancel_sent = false;
+    while let Ok(Ok(Some(line))) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), reader.next_line()).await
+    {
+        let v: serde_json::Value = serde_json::from_str(&line)?;
+        if !cancel_sent
+            && v["params"]["update"]["sessionUpdate"] == "tool_call"
+            && v["params"]["update"]["toolCallId"] == "wait:2"
+        {
+            cancel_sent = true;
+            send(
+                &mut client_out,
+                json!({"jsonrpc":"2.0","id":7,"method":"session/cancel","params":{"sessionId":sid}}),
+            )
+            .await?;
+        }
+        let done = v.get("id") == Some(&json!(6));
+        frames.push(v);
+        if done {
+            break;
+        }
+    }
+
+    let updates: Vec<&serde_json::Value> = frames
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .map(|f| &f["params"]["update"])
+        .collect();
+
+    // 1. Subagent `agent:agent_1` opened & completed as ACP `tool_call` / `tool_call_update` with `_meta.seffle.subagent`.
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "tool_call"
+        && u["toolCallId"] == "agent:agent_1"
+        && u["_meta"]["seffle"]["subagent"].is_object()));
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "tool_call_update"
+        && u["toolCallId"] == "agent:agent_1"
+        && u["status"] == "completed"));
+
+    // 2. Turn 1 opened & completed `wait:1`; Turn 2 opened `wait:2` (no ID collision!) and closed `failed` on cancel!
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "tool_call" && u["toolCallId"] == "wait:1"));
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "tool_call_update"
+        && u["toolCallId"] == "wait:1"
+        && u["status"] == "completed"));
+    assert!(cancel_sent, "expected Turn 2 to emit wait:2");
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "tool_call_update"
+        && u["toolCallId"] == "wait:2"
+        && u["status"] == "failed"));
+
+    // 3. `_seffle/jobs/kill` produced `terminal_update` with `signal: "SIGKILL"` and `tool_call_update` `failed`.
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "terminal_update"
+        && u["terminalId"] == "job:job_1"
+        && u["exitStatus"]["signal"] == "SIGKILL"));
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "tool_call_update"
+        && u["toolCallId"] == "job:job_1"
+        && u["status"] == "failed"));
+
+    drop(client_out);
+    let _ = srv_task.await;
+    Ok(())
+}

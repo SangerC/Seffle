@@ -2,7 +2,7 @@ use crate::config::{ReplMode, SeffleConfig, model_context_limit};
 use crate::context::{
     BlockKind, ContextManager, ContextSnapshot, ContextStats, RewindReport, RewindTarget,
 };
-use crate::jobs::JobSupervisor;
+use crate::jobs::{JobEventKind, JobSnapshot, JobSupervisor};
 use crate::llm::{
     ContextItem, ImageAttachment, ModelClient, ModelRequest, ModelStreamEvent, ModelTurnOutput,
     TokenUsage,
@@ -26,7 +26,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::{Mutex, RwLock, mpsc, watch};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
 
 /// Maximum private JSON size stored by opt-in `ctx.save_vars(names)` per session (256 KiB).
 const MAX_SAVED_VARS_BYTES: usize = 256 * 1024;
@@ -181,6 +181,17 @@ pub enum StopReason {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CellTelemetry {
+    pub output_metrics: OutputFormatMetrics,
+    /// Estimated tokens in the output shown to the model (~sent_bytes / 4; labeled as estimate).
+    pub estimated_sent_tokens: usize,
+    /// Estimated remaining context headroom (labeled as estimate).
+    pub estimated_context_remaining_tokens: usize,
+    pub context_limit_tokens: usize,
+    pub context_utilization: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
@@ -197,11 +208,25 @@ pub enum AgentEvent {
         output: EvalOutput,
         #[serde(default)]
         ops: CellOpsSummary,
+        #[serde(default)]
+        telemetry: CellTelemetry,
     },
     ContextRewound { report: RewindReport },
     YieldWaiting { spec: WaitSpec },
     YieldWoke { result: WakeResult },
     SteeringInjected { text: String },
+    JobEvent {
+        session_id: String,
+        kind: JobEventKind,
+        snapshot: JobSnapshot,
+    },
+    /// Streamed output chunk for an announced background job (consumed by ACP v2 clients).
+    JobOutputChunk {
+        session_id: String,
+        job_id: String,
+        stream: String,
+        data: String,
+    },
     SubagentEvent {
         parent_session_id: String,
         kind: SubagentEventKind,
@@ -396,6 +421,11 @@ fn build_observed_op(
             let srv = params.get("server").and_then(|v| v.as_str()).unwrap_or("?");
             let tool = params.get("tool").and_then(|v| v.as_str()).unwrap_or("?");
             ("mcp_call", Vec::new(), Some(format!("{srv}.{tool}")))
+        }
+        "mcp.spawn" => {
+            let srv = params.get("server").and_then(|v| v.as_str()).unwrap_or("?");
+            let tool = params.get("tool").and_then(|v| v.as_str()).unwrap_or("?");
+            ("mcp_spawn", Vec::new(), Some(format!("{srv}.{tool}")))
         }
         _ => return None,
     };
@@ -604,6 +634,8 @@ pub struct AgentSession {
     repl: Box<dyn ReplBackend>,
     instructions: String,
     steer: SteerQueue,
+    lifecycle_tx: broadcast::Sender<AgentEvent>,
+    chunk_tx: broadcast::Sender<AgentEvent>,
     active_cancel: Arc<RwLock<Option<watch::Receiver<bool>>>>,
     cell_observer: Arc<Mutex<Option<CellOpCollector>>>,
 }
@@ -807,6 +839,10 @@ impl AgentSession {
         }
 
         let context = Arc::new(Mutex::new(ctx_mgr));
+        let (lifecycle_tx, _) = broadcast::channel(512);
+        let (chunk_tx, _) = broadcast::channel(256);
+        jobs.set_session_context(id.clone(), lifecycle_tx.clone(), chunk_tx.clone())
+            .await;
         let mcp_names = mcp.configured_server_names().await;
         let instructions = inherited_instructions
             .unwrap_or_else(|| build_instructions(&config, &workspace, &mcp_names));
@@ -821,7 +857,8 @@ impl AgentSession {
             instructions.clone(),
             depth,
         );
-        let wake_mux = WakeMux::new(jobs.clone(), subagents.clone(), steer.clone());
+        subagents.set_lifecycle_tx(lifecycle_tx.clone()).await;
+        let wake_mux = WakeMux::new(jobs.clone(), subagents.clone(), mcp.clone(), steer.clone());
 
         Ok(Self {
             id,
@@ -837,6 +874,8 @@ impl AgentSession {
             repl,
             instructions,
             steer,
+            lifecycle_tx,
+            chunk_tx,
             active_cancel: Arc::new(RwLock::new(None)),
             cell_observer: Arc::new(Mutex::new(None)),
         })
@@ -846,8 +885,24 @@ impl AgentSession {
         self.steer.clone()
     }
 
+    pub fn jobs_handle(&self) -> JobSupervisor {
+        self.jobs.clone()
+    }
+
     pub fn subagents_handle(&self) -> SubagentSupervisor {
         self.subagents.clone()
+    }
+
+    pub fn lifecycle_sender(&self) -> broadcast::Sender<AgentEvent> {
+        self.lifecycle_tx.clone()
+    }
+
+    pub fn chunk_sender(&self) -> broadcast::Sender<AgentEvent> {
+        self.chunk_tx.clone()
+    }
+
+    pub fn subscribe_lifecycle(&self) -> broadcast::Receiver<AgentEvent> {
+        self.lifecycle_tx.subscribe()
     }
 
     pub fn instructions(&self) -> &str {
@@ -898,6 +953,7 @@ impl AgentSession {
 
     pub async fn shutdown(&mut self) {
         self.subagents.cancel_all().await;
+        self.mcp.cancel_all_tasks().await;
         self.jobs.kill_all().await;
         self.repl.shutdown().await;
     }
@@ -961,6 +1017,7 @@ impl AgentSession {
     ) -> Result<TurnSummary> {
         let started = Instant::now();
         *self.active_cancel.write().await = cancel_rx.clone();
+        self.jobs.set_turn_event_tx(event_tx.clone()).await;
         self.subagents.set_event_tx(event_tx.clone()).await;
         self.push_initial_prompt(prompt, images).await;
         let bridge = self.make_bridge();
@@ -1080,6 +1137,7 @@ impl AgentSession {
                     }))
                     .await;
                     if self.drain_steering(&event_tx).await > 0 {
+                        final_text.clear();
                         turn_state = None;
                         continue;
                     }
@@ -1167,35 +1225,82 @@ impl AgentSession {
                 self.rollup_subagent_usage(&mut turn_usage).await;
             }
 
-            // If we hit `max_steps_per_turn` without a final answer, spend ONE tool-free summary
-            // turn on the warm cached prefix so capped agents/subagents never return empty text!
-            if stop_reason == StopReason::MaxSteps
+            if is_cancelled(&cancel_rx) {
+                stop_reason = StopReason::Cancelled;
+            }
+
+            // If we hit `max_steps_per_turn` without a final answer (and at least one step ran),
+            // spend ONE tool-free summary turn on the warm cached prefix so capped agents/subagents
+            // never return empty text! Only commit the `[seffle:step_cap]` request block on success
+            // so cancelled/failed summaries never leave a dangling developer prompt in history.
+            if steps > 0
+                && stop_reason == StopReason::MaxSteps
                 && final_text.trim().is_empty()
                 && !is_cancelled(&cancel_rx)
             {
-                self.context.lock().await.push_block(
-                    BlockKind::Handoff,
-                    "step_cap_summary_request",
-                    vec![ContextItem::developer_text(
-                        "[seffle:step_cap] Step limit reached; tools are disabled for this final response. Summarize concisely what was accomplished, files modified, verification results, and any remaining items.",
-                    )],
+                let cap_prompt = ContextItem::developer_text(
+                    "[seffle:step_cap] Step limit reached; tools are disabled for this final response. Summarize concisely what was accomplished, files modified, verification results, and any remaining items.",
                 );
                 let sum_started = Instant::now();
-                if let Ok((Some(sum_out), sum_ttft)) = self
-                    .request_model_step(&turn_state, &event_tx, &mut cancel_rx, false)
+                match self
+                    .request_model_step_with_extra(
+                        &turn_state,
+                        &event_tx,
+                        &mut cancel_rx,
+                        false,
+                        Some(cap_prompt.clone()),
+                    )
                     .await
                 {
-                    timing.record_llm_request(sum_started.elapsed().as_millis() as u64, sum_ttft);
-                    turn_usage.add_assign(&sum_out.usage);
-                    self.context.lock().await.record_usage(&sum_out.usage);
-                    final_text = sum_out.assistant_text.clone();
-                    if !sum_out.output_items.is_empty() {
-                        self.context.lock().await.push_block(
-                            BlockKind::AssistantTurn,
-                            "step_cap_summary",
-                            sum_out.output_items,
-                        );
+                    Ok((Some(sum_out), sum_ttft)) => {
+                        let sum_llm_ms = sum_started.elapsed().as_millis() as u64;
+                        timing.record_llm_request(sum_llm_ms, sum_ttft);
+                        let sum_stream_body_ms =
+                            sum_ttft.map(|t| sum_llm_ms.saturating_sub(t.min(sum_llm_ms)));
+                        turn_usage.add_assign(&sum_out.usage);
+                        self.context.lock().await.record_usage(&sum_out.usage);
+                        for idx in pending_next_req_compactions.drain(..) {
+                            if let Some(ev) = compaction_events.get_mut(idx) {
+                                ev.next_request_input_tokens = Some(sum_out.usage.input_tokens);
+                                ev.next_request_cached_input_tokens =
+                                    Some(sum_out.usage.cached_input_tokens);
+                                ev.next_request_uncached_input_tokens =
+                                    Some(sum_out.usage.uncached_input_tokens());
+                            }
+                        }
+                        final_text = sum_out.assistant_text.clone();
+                        {
+                            let mut ctx = self.context.lock().await;
+                            ctx.push_block(
+                                BlockKind::Handoff,
+                                "step_cap_summary_request",
+                                vec![cap_prompt],
+                            );
+                            if !sum_out.output_items.is_empty() {
+                                ctx.push_block(
+                                    BlockKind::AssistantTurn,
+                                    "step_cap_summary",
+                                    sum_out.output_items,
+                                );
+                            }
+                        }
+                        self.log_trajectory(json!({
+                            "ts": Utc::now().to_rfc3339(), "session_id": self.id, "step": steps,
+                            "kind": "final", "step_cap_summary": true,
+                            "llm_ms": sum_llm_ms, "ttft_ms": sum_ttft,
+                            "stream_body_ms": sum_stream_body_ms, "usage": sum_out.usage,
+                            "uncached_input": sum_out.usage.uncached_input_tokens(),
+                            "assistant_chars": final_text.len(),
+                            "compaction_events": &compaction_events,
+                            "truncation_stats": &truncation_stats,
+                            "timing": &timing,
+                        }))
+                        .await;
                     }
+                    Ok((None, _)) => {
+                        stop_reason = StopReason::Cancelled;
+                    }
+                    Err(_) => {}
                 }
             }
             Ok(())
@@ -1207,6 +1312,7 @@ impl AgentSession {
             self.subagents.cancel_all().await;
         }
         self.rollup_subagent_usage(&mut turn_usage).await;
+        self.jobs.set_turn_event_tx(None).await;
         self.subagents.set_event_tx(None).await;
         *self.active_cancel.write().await = None;
         loop_res?;
@@ -1397,9 +1503,24 @@ impl AgentSession {
         cancel_rx: &mut Option<watch::Receiver<bool>>,
         allow_tools: bool,
     ) -> Result<(Option<ModelTurnOutput>, Option<u64>)> {
+        self.request_model_step_with_extra(turn_state, event_tx, cancel_rx, allow_tools, None)
+            .await
+    }
+
+    async fn request_model_step_with_extra(
+        &self,
+        turn_state: &Option<String>,
+        event_tx: &Option<mpsc::UnboundedSender<AgentEvent>>,
+        cancel_rx: &mut Option<watch::Receiver<bool>>,
+        allow_tools: bool,
+        extra_item: Option<ContextItem>,
+    ) -> Result<(Option<ModelTurnOutput>, Option<u64>)> {
         let req_started = Instant::now();
-        let (input_items, cache_breakpoint_indices) =
+        let (mut input_items, cache_breakpoint_indices) =
             self.context.lock().await.to_items_with_breakpoints();
+        if let Some(extra) = extra_item {
+            input_items.push(extra);
+        }
         let (m_tx, mut m_rx) = mpsc::unbounded_channel();
         let ev_clone = event_tx.clone();
         let forward_task = tokio::spawn(async move {
@@ -1548,22 +1669,37 @@ impl AgentSession {
             if eval_res.error.is_some() || eval_res.timed_out || eval_res.state_lost {
                 any_failed = true;
             }
-            if let Some(tx) = event_tx {
-                let _ = tx.send(AgentEvent::ReplFinished {
-                    call_id: call.call_id.clone(),
-                    step,
-                    output: eval_res.clone(),
-                    ops: ops_summary.clone(),
-                });
-            }
 
-            let warn = self.context.lock().await.budget_warning();
+            let (warn, ctx_stats) = {
+                let ctx = self.context.lock().await;
+                (ctx.budget_warning(), ctx.stats())
+            };
             let (formatted, fmt_metrics) = eval_res.format_for_model_with_metrics(
                 self.config.repl_mode,
                 self.config.max_output_chars,
                 warn.as_deref(),
             );
             truncation_stats.record(&fmt_metrics);
+            let estimated_sent_tokens = fmt_metrics.sent_bytes.div_ceil(4);
+            let estimated_context_remaining_tokens = ctx_stats
+                .context_limit_tokens
+                .saturating_sub(ctx_stats.estimated_context_tokens);
+            let telemetry = CellTelemetry {
+                output_metrics: fmt_metrics.clone(),
+                estimated_sent_tokens,
+                estimated_context_remaining_tokens,
+                context_limit_tokens: ctx_stats.context_limit_tokens,
+                context_utilization: ctx_stats.utilization_ratio as f64,
+            };
+            if let Some(tx) = event_tx {
+                let _ = tx.send(AgentEvent::ReplFinished {
+                    call_id: call.call_id.clone(),
+                    step,
+                    output: eval_res.clone(),
+                    ops: ops_summary.clone(),
+                    telemetry,
+                });
+            }
             logs.push(json!({
                 "call_id": call.call_id, "cell_index": eval_res.cell_index,
                 "code_chars": call.code.len(), "code": call.code,
@@ -1584,6 +1720,37 @@ impl AgentSession {
             ));
         }
         Some((outputs, logs, any_failed))
+    }
+
+    async fn collect_step_footers(&self, step: usize) -> Vec<String> {
+        let mut footers = Vec::new();
+        // Passive `[seffle:bg_done]` footer: surface newly completed background jobs, subagents,
+        // and async MCP tasks once per foreground step (skipped when `yield_until` is staged so
+        // `WakeMux` delivers the wake event without duplicates; strictly append-only for KV cache).
+        if !self.wake_mux.has_pending_yield().await {
+            let mut bg_notices = self.jobs.drain_newly_finished_notices().await;
+            bg_notices.extend(self.subagents.drain_newly_finished_notices().await);
+            bg_notices.extend(self.mcp.drain_newly_finished_notices().await);
+            if !bg_notices.is_empty() {
+                footers.push(format!("[seffle:bg_done] {}", bg_notices.join(" · ")));
+            }
+        }
+        // Turn-local late step-budget warning (append-only so KV-cache prefixes stay immutable;
+        // counts model steps once even with multi-call steps).
+        let remaining_tool_steps = self.config.max_steps_per_turn.saturating_sub(step + 1);
+        let warn_step_budget = (remaining_tool_steps == 4 && self.config.max_steps_per_turn > 4)
+            || (remaining_tool_steps == 1 && self.config.max_steps_per_turn >= 2);
+        if warn_step_budget {
+            let plural = if remaining_tool_steps == 1 {
+                "step"
+            } else {
+                "steps"
+            };
+            footers.push(format!(
+                "[seffle:step_budget] {remaining_tool_steps} tool {plural} remaining in this turn; prioritize final verification or wrap up."
+            ));
+        }
+        footers
     }
 
     async fn commit_turn_or_rewind(
@@ -1613,6 +1780,7 @@ impl AgentSession {
                 }
             }
         }
+        let step_footers = self.collect_step_footers(step).await;
         let pending_op = self.context.lock().await.take_pending_op();
         if let Some(op) = pending_op {
             let started = Instant::now();
@@ -1629,6 +1797,10 @@ impl AgentSession {
             if !active_jobs.is_empty() {
                 manifest.push_str("\n- active background jobs: ");
                 manifest.push_str(&active_jobs.join(", "));
+            }
+            for f in &step_footers {
+                manifest.push('\n');
+                manifest.push_str(f);
             }
             let report = self.context.lock().await.apply_rewind(op, &manifest)?;
             let ev = CompactionEvent {
@@ -1650,6 +1822,14 @@ impl AgentSession {
             }
             Ok((Some(report), Some(ev)))
         } else {
+            if !step_footers.is_empty() {
+                if let Some(ContextItem::ToolResult { output, .. }) = tool_outputs.last_mut() {
+                    for f in &step_footers {
+                        output.push('\n');
+                        output.push_str(f);
+                    }
+                }
+            }
             model_items.extend(tool_outputs);
             self.context.lock().await.push_block(
                 BlockKind::ToolExchange,
@@ -1674,13 +1854,14 @@ impl AgentSession {
             let _ = tx.send(AgentEvent::YieldWaiting { spec: spec.clone() });
         }
         let wake_res = self.wake_mux.wait(&spec, cancel_rx.clone(), true).await?;
-        if wake_res.cancelled {
-            return Ok(false);
-        }
+        // Always emit `YieldWoke` (including on cancel) so ACP/CLI close open `wait:<seq>` rows cleanly!
         if let Some(tx) = event_tx {
             let _ = tx.send(AgentEvent::YieldWoke {
                 result: wake_res.clone(),
             });
+        }
+        if wake_res.cancelled {
+            return Ok(false);
         }
         self.context.lock().await.push_block(
             BlockKind::JobEvent,

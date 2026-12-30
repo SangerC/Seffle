@@ -1,4 +1,5 @@
 use crate::jobs::{JobProgress, JobSnapshot, JobSupervisor};
+use crate::mcp::{McpManager, McpTaskSnapshot};
 use crate::subagents::{SubagentSnapshot, SubagentSupervisor};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -59,13 +60,15 @@ impl SteerQueue {
     }
 }
 
-/// Unified reactive wait specification across jobs, subagents, pure timers, and live user steering.
+/// Unified reactive wait specification across jobs, subagents, async MCP tasks, timers, and user steering.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WaitSpec {
     #[serde(default)]
     pub job_ids: Vec<String>,
     #[serde(default)]
     pub agent_ids: Vec<String>,
+    #[serde(default)]
+    pub mcp_ids: Vec<String>,
     #[serde(default)]
     pub until_regex: Option<String>,
     #[serde(default)]
@@ -87,25 +90,34 @@ pub struct WakeResult {
     #[serde(default)]
     pub agents: Vec<SubagentSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_tasks: Vec<McpTaskSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steering_messages: Vec<String>,
 }
 
 /// Unified event multiplexer replacing separate per-supervisor wait/yield loops.
 /// Single `tokio::select!` over per-job `watch` receivers, subagent completion state,
-/// live `SteerQueue` wakeups, turn `cancel_rx`, and deadline timer.
+/// async MCP task completion state, live `SteerQueue` wakeups, turn `cancel_rx`, and deadline timer.
 #[derive(Clone)]
 pub struct WakeMux {
     jobs: JobSupervisor,
     subagents: SubagentSupervisor,
+    mcp: McpManager,
     steer: SteerQueue,
     pending_yield: Arc<Mutex<Option<WaitSpec>>>,
 }
 
 impl WakeMux {
-    pub fn new(jobs: JobSupervisor, subagents: SubagentSupervisor, steer: SteerQueue) -> Self {
+    pub fn new(
+        jobs: JobSupervisor,
+        subagents: SubagentSupervisor,
+        mcp: McpManager,
+        steer: SteerQueue,
+    ) -> Self {
         Self {
             jobs,
             subagents,
+            mcp,
             steer,
             pending_yield: Arc::new(Mutex::new(None)),
         }
@@ -115,17 +127,21 @@ impl WakeMux {
         &self.steer
     }
 
+    pub async fn has_pending_yield(&self) -> bool {
+        self.pending_yield.lock().await.is_some()
+    }
+
     /// Stage (or merge into!) a turn-boundary reactive yield. Calling `jobs.yield_until(j1)` and
-    /// `agents.yield_until(a1)` in the same cell merges cleanly instead of overwriting!
+    /// `agents.yield_until(a1)` or `yield_until(mcp=m1)` in the same cell merges cleanly!
     pub async fn stage_yield(&self, mut spec: WaitSpec) -> Result<WaitSpec> {
         dedup_in_place(&mut spec.job_ids);
         dedup_in_place(&mut spec.agent_ids);
+        dedup_in_place(&mut spec.mcp_ids);
+        spec.until_regex = spec.until_regex.filter(|s| !s.is_empty());
         // Validate regex upfront inside the cell so an invalid pattern is a recoverable cell error,
         // NOT a post-cell turn abort!
         if let Some(pat) = &spec.until_regex {
-            if !pat.is_empty() {
-                Regex::new(pat).with_context(|| format!("invalid yield_until regex '{pat}'"))?;
-            }
+            Regex::new(pat).with_context(|| format!("invalid yield_until regex '{pat}'"))?;
         }
         for id in &spec.job_ids {
             if !self.jobs.exists(id).await {
@@ -135,6 +151,11 @@ impl WakeMux {
         for id in &spec.agent_ids {
             if !self.subagents.exists(id).await {
                 bail!("unknown subagent id '{id}'");
+            }
+        }
+        for id in &spec.mcp_ids {
+            if !self.mcp.task_exists(id).await {
+                bail!("unknown MCP task id '{id}'");
             }
         }
         let mut slot = self.pending_yield.lock().await;
@@ -147,6 +168,11 @@ impl WakeMux {
             for id in spec.agent_ids {
                 if !existing.agent_ids.contains(&id) {
                     existing.agent_ids.push(id);
+                }
+            }
+            for id in spec.mcp_ids {
+                if !existing.mcp_ids.contains(&id) {
+                    existing.mcp_ids.push(id);
                 }
             }
             if let Some(new_rx) = spec.until_regex {
@@ -191,9 +217,12 @@ impl WakeMux {
         dedup_in_place(&mut job_ids);
         let mut agent_ids = spec.agent_ids.clone();
         dedup_in_place(&mut agent_ids);
+        let mut mcp_ids = spec.mcp_ids.clone();
+        dedup_in_place(&mut mcp_ids);
         let mut norm_spec = spec.clone();
         norm_spec.job_ids = job_ids;
         norm_spec.agent_ids = agent_ids;
+        norm_spec.mcp_ids = mcp_ids;
         let spec = &norm_spec;
 
         let mut job_watchers: Vec<(String, watch::Receiver<JobProgress>)> =
@@ -206,8 +235,14 @@ impl WakeMux {
                 bail!("unknown subagent id '{id}'");
             }
         }
+        for id in &spec.mcp_ids {
+            if !self.mcp.task_exists(id).await {
+                bail!("unknown MCP task id '{id}'");
+            }
+        }
 
         let mut agent_rx = self.subagents.subscribe_state();
+        let mut mcp_rx = self.mcp.subscribe_task_state();
         let mut steer_rx = self.steer.subscribe();
 
         let start = Instant::now();
@@ -274,6 +309,13 @@ impl WakeMux {
                     let _ = agent_rx.changed().await;
                 }
             };
+            let mcp_fut = async {
+                if spec.mcp_ids.is_empty() {
+                    std::future::pending::<()>().await;
+                } else {
+                    let _ = mcp_rx.changed().await;
+                }
+            };
             let steer_fut = async {
                 if !wake_on_steer {
                     std::future::pending::<()>().await;
@@ -295,6 +337,7 @@ impl WakeMux {
             tokio::select! {
                 _ = jobs_fut => {}
                 _ = agents_fut => {}
+                _ = mcp_fut => {}
                 _ = steer_fut => {}
                 _ = cancel_fut => {}
                 _ = tokio::time::sleep(remaining) => {}
@@ -311,7 +354,7 @@ impl WakeMux {
         last_match: &mut Option<(String, String)>,
         start: Instant,
     ) -> Option<WakeResult> {
-        let total_targets = job_watchers.len() + spec.agent_ids.len();
+        let total_targets = job_watchers.len() + spec.agent_ids.len() + spec.mcp_ids.len();
         if total_targets == 0 {
             // Pure timer wait — only wakes on steer, cancel, or deadline.
             return None;
@@ -364,6 +407,13 @@ impl WakeMux {
             }
         }
 
+        let mut done_mcp = Vec::new();
+        for id in &spec.mcp_ids {
+            if self.mcp.is_task_done(id).await {
+                done_mcp.push(id.clone());
+            }
+        }
+
         if !spec.wait_all {
             if let Some(jid) = done_jobs.into_iter().next() {
                 return Some(
@@ -386,24 +436,42 @@ impl WakeMux {
                         .await,
                 );
             }
+            if !done_mcp.is_empty() {
+                return Some(
+                    self.build_result("mcp_done", false, false, None, None, start, spec, vec![])
+                        .await,
+                );
+            }
             return None;
         }
 
-        // `wait_all == true`: wake once EVERY watched job is matched-or-exited AND EVERY agent is done!
-        if jobs_resolved == job_watchers.len() && done_agents.len() == spec.agent_ids.len() {
-            let (trigger, mid, mline) =
-                if regex.is_some() && matched_jobs.len() == job_watchers.len() && spec.agent_ids.is_empty() {
-                    let (j, l) = last_match
-                        .clone()
-                        .unwrap_or_else(|| (spec.job_ids[0].clone(), String::new()));
-                    ("pattern_all", Some(j), (!l.is_empty()).then_some(l))
-                } else if spec.agent_ids.is_empty() {
-                    ("all_exited", done_jobs.into_iter().next(), None)
-                } else if job_watchers.is_empty() {
-                    ("all_completed", None, None)
-                } else {
-                    ("all_satisfied", last_match.as_ref().map(|(j, _)| j.clone()), last_match.as_ref().map(|(_, l)| l.clone()))
-                };
+        // `wait_all == true`: wake once EVERY watched job, subagent, AND async MCP task is satisfied!
+        if jobs_resolved == job_watchers.len()
+            && done_agents.len() == spec.agent_ids.len()
+            && done_mcp.len() == spec.mcp_ids.len()
+        {
+            let (trigger, mid, mline) = if regex.is_some()
+                && matched_jobs.len() == job_watchers.len()
+                && spec.agent_ids.is_empty()
+                && spec.mcp_ids.is_empty()
+            {
+                let (j, l) = last_match
+                    .clone()
+                    .unwrap_or_else(|| (spec.job_ids[0].clone(), String::new()));
+                ("pattern_all", Some(j), (!l.is_empty()).then_some(l))
+            } else if spec.agent_ids.is_empty() && spec.mcp_ids.is_empty() {
+                ("all_exited", done_jobs.into_iter().next(), None)
+            } else if job_watchers.is_empty() && spec.mcp_ids.is_empty() {
+                ("all_completed", None, None)
+            } else if job_watchers.is_empty() && spec.agent_ids.is_empty() {
+                ("all_mcp_done", None, None)
+            } else {
+                (
+                    "all_satisfied",
+                    last_match.as_ref().map(|(j, _)| j.clone()),
+                    last_match.as_ref().map(|(_, l)| l.clone()),
+                )
+            };
             return Some(
                 self.build_result(trigger, false, false, mid, mline, start, spec, vec![])
                     .await,
@@ -425,8 +493,19 @@ impl WakeMux {
         spec: &WaitSpec,
         steering_messages: Vec<String>,
     ) -> WakeResult {
-        let jobs = self.jobs.snapshot_many(&spec.job_ids, 40).await;
-        let agents = self.subagents.snapshot_many(&spec.agent_ids).await;
+        // Atomically snapshot AND mark completed targets as notified under each entry's mutex ONLY
+        // when `!cancelled` (cancelled yields are not delivered to model context, so newly finished
+        // background tasks must still surface on the next turn via `[seffle:bg_done]`).
+        let mark = !cancelled;
+        let jobs = self.jobs.snapshot_many_opts(&spec.job_ids, 40, mark).await;
+        let agents = self
+            .subagents
+            .snapshot_many_opts(&spec.agent_ids, mark)
+            .await;
+        let mcp_tasks = self
+            .mcp
+            .snapshot_many_tasks_opts(&spec.mcp_ids, mark)
+            .await;
         WakeResult {
             triggered_by: triggered_by.to_string(),
             timed_out,
@@ -436,6 +515,7 @@ impl WakeMux {
             elapsed_ms: start.elapsed().as_millis() as u64,
             jobs,
             agents,
+            mcp_tasks,
             steering_messages,
         }
     }
@@ -463,6 +543,7 @@ impl WakeMux {
         let spec = WaitSpec {
             job_ids: parse_id_list(params.get("job_ids").or_else(|| params.get("jobs"))),
             agent_ids: parse_id_list(params.get("agent_ids").or_else(|| params.get("agents"))),
+            mcp_ids: parse_id_list(params.get("mcp_ids").or_else(|| params.get("mcp"))),
             until_regex: params
                 .get("until_regex")
                 .or_else(|| params.get("until"))
@@ -485,9 +566,10 @@ impl WakeMux {
                 "staged": true,
                 "job_ids": merged.job_ids,
                 "agent_ids": merged.agent_ids,
+                "mcp_ids": merged.mcp_ids,
                 "wait_all": merged.wait_all,
                 "timeout_ms": merged.timeout_ms,
-                "note": "Turn will yield after this cell and wake automatically on job/agent/timer/user-steer."
+                "note": "Turn will yield after this cell and wake automatically on job/agent/mcp/timer/user-steer."
             }))
         } else {
             let res = self.wait(&spec, cancel_rx, false).await?;
@@ -546,11 +628,12 @@ mod tests {
         let parent_ctx = Arc::new(tokio::sync::Mutex::new(
             crate::context::ContextManager::new(100_000, 0.75, 0.90),
         ));
+        let mcp = McpManager::default();
         let subagents = SubagentSupervisor::new(
             "sess_test".to_string(),
             SeffleConfig::default(),
             Arc::new(DummyModel),
-            McpManager::default(),
+            mcp.clone(),
             ws,
             parent_ctx,
             String::new(),
@@ -560,7 +643,7 @@ mod tests {
         let steer = SteerQueue::new();
         let j1 = jobs.spawn("echo one".to_string(), None).await.unwrap().id;
         let j2 = jobs.spawn("echo two".to_string(), None).await.unwrap().id;
-        let mux = WakeMux::new(jobs.clone(), subagents, steer);
+        let mux = WakeMux::new(jobs.clone(), subagents, mcp, steer);
 
         // Invalid regex must be rejected upfront during staging (recoverable cell error).
         let bad = mux

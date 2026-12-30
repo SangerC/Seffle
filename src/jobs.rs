@@ -1,3 +1,4 @@
+use crate::agent::AgentEvent;
 use crate::workspace::{PolicyAction, WorkspaceFs};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -10,12 +11,21 @@ use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
 use tokio::time::{Duration, Instant};
 
 const MAX_BUFFERED_LINES: usize = 2_000;
 const MAX_LINE_BYTES: usize = 16_384;
 const MAX_LOG_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STREAM_CHUNK_BYTES: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobEventKind {
+    Started,
+    Exited,
+    Killed,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,6 +111,12 @@ struct JobEntry {
     matched_err_line: usize,
     matched_partial_out: String,
     matched_partial_err: String,
+    /// True once this job has been promoted to a client-visible background job (`jobs.spawn` or
+    /// timed-out `run()`/`sh()`). Ephemeral synchronous commands stay `false` so they never emit
+    /// separate job cards or `[seffle:bg_done]` footers.
+    announced: bool,
+    /// True once terminal completion has been surfaced via `[seffle:bg_done]` or a `WakeResult`.
+    bg_notified: bool,
     kill_tx: Option<tokio::sync::oneshot::Sender<()>>,
     progress_tx: watch::Sender<JobProgress>,
 }
@@ -179,6 +195,14 @@ pub struct JobSupervisor {
     workspace: Option<WorkspaceFs>,
     jobs: Arc<RwLock<HashMap<String, Arc<Mutex<JobEntry>>>>>,
     counter: Arc<std::sync::atomic::AtomicUsize>,
+    session_id: Arc<RwLock<String>>,
+    /// Low-volume critical lifecycle events (`JobEvent::Started/Exited/Killed`), strictly isolated
+    /// from output bursts so high-volume stdout/stderr can NEVER evict lifecycle transitions.
+    lifecycle_tx: Arc<RwLock<Option<broadcast::Sender<AgentEvent>>>>,
+    /// Separate lossy broadcast channel for ACP v2 `JobOutputChunk` streaming (zero overhead when
+    /// no v2 subscriber is attached).
+    chunk_tx: Arc<RwLock<Option<broadcast::Sender<AgentEvent>>>>,
+    turn_event_tx: Arc<RwLock<Option<mpsc::UnboundedSender<AgentEvent>>>>,
 }
 
 impl JobSupervisor {
@@ -202,6 +226,10 @@ impl JobSupervisor {
             workspace: None,
             jobs: Arc::new(RwLock::new(HashMap::new())),
             counter: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            session_id: Arc::new(RwLock::new(String::new())),
+            lifecycle_tx: Arc::new(RwLock::new(None)),
+            chunk_tx: Arc::new(RwLock::new(None)),
+            turn_event_tx: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -217,6 +245,21 @@ impl JobSupervisor {
         self
     }
 
+    pub async fn set_session_context(
+        &self,
+        session_id: String,
+        lifecycle_tx: broadcast::Sender<AgentEvent>,
+        chunk_tx: broadcast::Sender<AgentEvent>,
+    ) {
+        *self.session_id.write().await = session_id;
+        *self.lifecycle_tx.write().await = Some(lifecycle_tx);
+        *self.chunk_tx.write().await = Some(chunk_tx);
+    }
+
+    pub async fn set_turn_event_tx(&self, tx: Option<mpsc::UnboundedSender<AgentEvent>>) {
+        *self.turn_event_tx.write().await = tx;
+    }
+
     pub async fn spawn(&self, command: String, cwd: Option<&Path>) -> Result<JobSnapshot> {
         self.spawn_with_opts(command, cwd, false).await
     }
@@ -226,6 +269,16 @@ impl JobSupervisor {
         command: String,
         cwd: Option<&Path>,
         pty: bool,
+    ) -> Result<JobSnapshot> {
+        self.spawn_internal(command, cwd, pty, true).await
+    }
+
+    async fn spawn_internal(
+        &self,
+        command: String,
+        cwd: Option<&Path>,
+        pty: bool,
+        announce: bool,
     ) -> Result<JobSnapshot> {
         let workdir = match cwd {
             Some(p) if p.is_absolute() => p.to_path_buf(),
@@ -308,25 +361,51 @@ impl JobSupervisor {
             matched_err_line: 0,
             matched_partial_out: String::new(),
             matched_partial_err: String::new(),
+            announced: announce,
+            bg_notified: !announce,
             kill_tx: Some(kill_tx),
             progress_tx: progress_tx.clone(),
         }));
 
         self.jobs.write().await.insert(id.clone(), entry.clone());
+        let initial_snap = {
+            let sid = self.session_id.read().await.clone();
+            let ltx = self.lifecycle_tx.read().await.clone();
+            let ttx = self.turn_event_tx.read().await.clone();
+            let guard = entry.lock().await;
+            let snap = guard.snapshot(20);
+            if announce {
+                // Emit synchronously while holding `entry.lock()` BEFORE spawning pumps/exit waiter
+                // so `Started` is strictly ordered ahead of every chunk and `Exited`/`Killed`!
+                send_job_event_sync(&sid, ltx.as_ref(), ttx.as_ref(), JobEventKind::Started, snap.clone());
+            }
+            snap
+        };
+
+        let sid_ref = self.session_id.clone();
+        let ltx_ref = self.lifecycle_tx.clone();
+        let ctx_ref = self.chunk_tx.clone();
+        let ttx_ref = self.turn_event_tx.clone();
 
         let out_handle = stdout.map(|out| {
             let entry_c = entry.clone();
             let path = stdout_log_path.clone();
+            let sid_c = sid_ref.clone();
+            let ctx_c = ctx_ref.clone();
+            let jid_c = id.clone();
             tokio::spawn(async move {
-                pump_lossy_lines(out, false, path, entry_c).await;
+                pump_lossy_lines(out, false, path, entry_c, jid_c, sid_c, ctx_c).await;
             })
         });
 
         let err_handle = stderr.map(|err| {
             let entry_c = entry.clone();
             let path = stderr_log_path.clone();
+            let sid_c = sid_ref.clone();
+            let ctx_c = ctx_ref.clone();
+            let jid_c = id.clone();
             tokio::spawn(async move {
-                pump_lossy_lines(err, true, path, entry_c).await;
+                pump_lossy_lines(err, true, path, entry_c, jid_c, sid_c, ctx_c).await;
             })
         });
 
@@ -370,12 +449,26 @@ impl JobSupervisor {
                 (None, None) => {}
             }
 
+            // Snapshot channels BEFORE locking `entry_w`, then emit `Exited`/`Killed` synchronously
+            // WHILE holding `entry_w` (before `progress_tx.send_replace(done=true)` unblocks waiters)
+            // so `Started` -> chunks -> `Exited`/`Killed` is strictly ordered!
+            let sid = sid_ref.read().await.clone();
+            let ltx = ltx_ref.read().await.clone();
+            let ttx = ttx_ref.read().await.clone();
             {
                 let mut guard = entry_w.lock().await;
+                let ev_kind = match final_status {
+                    JobStatus::Killed => JobEventKind::Killed,
+                    _ => JobEventKind::Exited,
+                };
                 guard.status = final_status;
                 guard.finished_at = Some(Utc::now());
                 guard.kill_tx = None;
                 let total = guard.total_lines;
+                if guard.announced {
+                    let snap = guard.snapshot(30);
+                    send_job_event_sync(&sid, ltx.as_ref(), ttx.as_ref(), ev_kind, snap);
+                }
                 // Use `send_replace` (NOT `send`) so completion is NEVER dropped when 0 receivers
                 // are currently subscribed (fixes late `wait()` / `kill()` hanging until timeout!).
                 guard.progress_tx.send_replace(JobProgress {
@@ -385,8 +478,7 @@ impl JobSupervisor {
             }
         });
 
-        let snap = entry.lock().await.snapshot(20);
-        Ok(snap)
+        Ok(initial_snap)
     }
 
     /// Hybrid auto-yield command runner: runs `command` with project venv/conda PATH active;
@@ -414,7 +506,8 @@ impl JobSupervisor {
         mut cancel_rx: Option<watch::Receiver<bool>>,
     ) -> Result<RunOutput> {
         let start = Instant::now();
-        let snap = self.spawn_with_opts(command, cwd, pty).await?;
+        // Start unannounced: fast synchronous commands never emit separate background job cards.
+        let snap = self.spawn_internal(command, cwd, pty, false).await?;
         let mut guard = KillOnDrop {
             jobs: self.clone(),
             id: snap.id.clone(),
@@ -461,20 +554,37 @@ impl JobSupervisor {
             let _ = self.kill(&snap.id).await;
         }
 
-        let (stdout, stderr) = self.output(&snap.id).await.unwrap_or_default();
+        // Snapshot channels BEFORE locking `entry` so promotion (`announced = true`), disarming
+        // `KillOnDrop`, and emitting `JobEventKind::Started` happen atomically under `entry.lock()`,
+        // guaranteeing `Started` ALWAYS precedes any `JobOutputChunk` or `Exited`/`Killed`!
+        let sid = self.session_id.read().await.clone();
+        let ltx = self.lifecycle_tx.read().await.clone();
+        let ttx = self.turn_event_tx.read().await.clone();
         let (completed, running, exit_code, raw_log_path) = {
-            if let Some(entry) = self.jobs.read().await.get(&snap.id).cloned() {
-                let g = entry.lock().await;
+            let entry = self.jobs.read().await.get(&snap.id).cloned();
+            if let Some(entry) = entry {
+                let mut g = entry.lock().await;
                 let (c, r, code) = match g.status {
                     JobStatus::Exited { code } => (true, false, code),
                     JobStatus::Killed => (false, false, None),
                     JobStatus::Running => (false, true, None),
                 };
+                if r && !cancelled && !kill_on_timeout {
+                    g.announced = true;
+                    g.bg_notified = false;
+                    guard.armed = false;
+                    let bg_snap = g.snapshot(20);
+                    send_job_event_sync(&sid, ltx.as_ref(), ttx.as_ref(), JobEventKind::Started, bg_snap);
+                }
                 (c, r, code, Some(g.stdout_log_path.display().to_string()))
             } else {
                 (false, false, None, None)
             }
         };
+
+        // Read logs AFTER confirming `g.status` (the exit waiter flushes & drains both pumps BEFORE
+        // setting `JobStatus::Exited`) and BEFORE reaping so boundary exits never return truncated stdout!
+        let (stdout, stderr) = self.output(&snap.id).await.unwrap_or_default();
 
         guard.armed = false;
         let should_reap = completed || cancelled || kill_on_timeout;
@@ -694,7 +804,12 @@ impl JobSupervisor {
             self.jobs.read().await.values().cloned().collect();
         let mut out = Vec::with_capacity(entries.len());
         for e in entries {
-            out.push(e.lock().await.snapshot(10));
+            let g = e.lock().await;
+            // Only surface announced background jobs (`jobs.spawn` and timed-out backgrounded
+            // `run()`/`sh()`); fast ephemeral synchronous commands stay internal until promoted.
+            if g.announced {
+                out.push(g.snapshot(10));
+            }
         }
         out.sort_by(|a, b| a.started_at.cmp(&b.started_at));
         out
@@ -889,10 +1004,24 @@ impl JobSupervisor {
     }
 
     pub async fn snapshot_many(&self, job_ids: &[String], tail: usize) -> Vec<JobSnapshot> {
+        self.snapshot_many_opts(job_ids, tail, false).await
+    }
+
+    pub async fn snapshot_many_opts(
+        &self,
+        job_ids: &[String],
+        tail: usize,
+        mark_notified: bool,
+    ) -> Vec<JobSnapshot> {
         let mut out = Vec::with_capacity(job_ids.len());
         for id in job_ids {
-            if let Ok(s) = self.snapshot(id, tail).await {
-                out.push(s);
+            let entry = self.jobs.read().await.get(id).cloned();
+            if let Some(entry) = entry {
+                let mut g = entry.lock().await;
+                if mark_notified && g.is_done() {
+                    g.bg_notified = true;
+                }
+                out.push(g.snapshot(tail));
             }
         }
         out
@@ -905,6 +1034,61 @@ impl JobSupervisor {
             .filter(|j| matches!(j.status, JobStatus::Running))
             .map(|j| format!("{} (running: `{}`)", j.id, j.command))
             .collect()
+    }
+
+    pub async fn active_announced_snapshots(&self) -> Vec<JobSnapshot> {
+        let entries: Vec<Arc<Mutex<JobEntry>>> =
+            self.jobs.read().await.values().cloned().collect();
+        let mut out = Vec::new();
+        for e in entries {
+            let g = e.lock().await;
+            if g.announced && matches!(g.status, JobStatus::Running) {
+                out.push(g.snapshot(10));
+            }
+        }
+        out.sort_by_key(|s| s.started_at);
+        out
+    }
+
+    pub async fn mark_notified(&self, job_ids: &[String]) {
+        for id in job_ids {
+            let entry = self.jobs.read().await.get(id).cloned();
+            if let Some(entry) = entry {
+                let mut g = entry.lock().await;
+                if g.is_done() {
+                    g.bg_notified = true;
+                }
+            }
+        }
+    }
+
+    pub async fn drain_newly_finished_notices(&self) -> Vec<String> {
+        let entries: Vec<Arc<Mutex<JobEntry>>> =
+            self.jobs.read().await.values().cloned().collect();
+        let mut finished: Vec<(DateTime<Utc>, String)> = Vec::new();
+        for e in entries {
+            let mut g = e.lock().await;
+            if g.announced && g.is_done() && !g.bg_notified {
+                g.bg_notified = true;
+                let elapsed = g
+                    .finished_at
+                    .map(|f| (f - g.started_at).num_milliseconds().max(0) as f64 / 1000.0)
+                    .unwrap_or(0.0);
+                let label = match g.status {
+                    JobStatus::Exited { code: Some(c) } => {
+                        format!("{} exited({}, {:.1}s)", g.id, c, elapsed)
+                    }
+                    JobStatus::Exited { code: None } => {
+                        format!("{} exited(signal, {:.1}s)", g.id, elapsed)
+                    }
+                    JobStatus::Killed => format!("{} killed({:.1}s)", g.id, elapsed),
+                    JobStatus::Running => continue,
+                };
+                finished.push((g.finished_at.unwrap_or(g.started_at), label));
+            }
+        }
+        finished.sort_by_key(|(ts, _)| *ts);
+        finished.into_iter().map(|(_, s)| s).collect()
     }
 
     /// Canonical `jobs.*` HostBridge dispatcher (wait/yield_until are handled by `WakeMux`).
@@ -977,6 +1161,96 @@ impl JobSupervisor {
     }
 }
 
+fn send_job_event_sync(
+    session_id: &str,
+    lifecycle_tx: Option<&broadcast::Sender<AgentEvent>>,
+    turn_event_tx: Option<&mpsc::UnboundedSender<AgentEvent>>,
+    kind: JobEventKind,
+    snapshot: JobSnapshot,
+) {
+    let ev = AgentEvent::JobEvent {
+        session_id: session_id.to_string(),
+        kind,
+        snapshot,
+    };
+    if let Some(ltx) = lifecycle_tx {
+        let _ = ltx.send(ev.clone());
+    }
+    if let Some(ttx) = turn_event_tx {
+        let _ = ttx.send(ev);
+    }
+}
+
+/// Emit valid-UTF-8 slices of at most `MAX_STREAM_CHUNK_BYTES` without dropping bytes or splitting
+/// multi-byte UTF-8 sequences across chunks.
+fn emit_utf8_stream_chunks(
+    text: &str,
+    session_id: &str,
+    job_id: &str,
+    stream_name: &str,
+    ctx: &broadcast::Sender<AgentEvent>,
+) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut split = rest.len().min(MAX_STREAM_CHUNK_BYTES);
+        while split > 0 && !rest.is_char_boundary(split) {
+            split -= 1;
+        }
+        if split == 0 {
+            split = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(rest.len());
+        }
+        let piece = &rest[..split];
+        let _ = ctx.send(AgentEvent::JobOutputChunk {
+            session_id: session_id.to_string(),
+            job_id: job_id.to_string(),
+            stream: stream_name.to_string(),
+            data: piece.to_string(),
+        });
+        rest = &rest[split..];
+    }
+}
+
+/// Decode complete UTF-8 prefix from `buf`, carrying any 1..3-byte incomplete trailing UTF-8
+/// sequence for the next `read()` (replacing truly invalid bytes with U+FFFD).
+fn drain_utf8_with_carry(buf: &mut Vec<u8>, flush_eof: bool) -> String {
+    if buf.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        match std::str::from_utf8(&buf[pos..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                pos = buf.len();
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    out.push_str(std::str::from_utf8(&buf[pos..pos + valid_len]).unwrap());
+                    pos += valid_len;
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        pos += bad_len;
+                    }
+                    None => {
+                        if flush_eof {
+                            out.push('\u{FFFD}');
+                            pos = buf.len();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    buf.drain(..pos);
+    out
+}
+
 /// Pump child stdout/stderr:
 /// 1. Writes **raw, unmodified bytes** directly to the private (0600) disk log so `sh().stdout`
 ///    and `jobs.output()` are 100% byte-exact for arbitrarily long single-line JSON/base64/UTF-8!
@@ -984,11 +1258,17 @@ impl JobSupervisor {
 ///    and exposes uncommitted trailing partial bytes in `partial_out`/`partial_err` so
 ///    newline-less interactive prompts & multi-write anchors match immediately without ever
 ///    mutating the log bytes!
+/// 3. For announced background jobs with an active ACP v2 chunk subscriber, streams bounded valid
+///    UTF-8 chunks on the dedicated `chunk_tx` channel without ever dropping bytes or evicting
+///    lifecycle events.
 async fn pump_lossy_lines<R: AsyncRead + Unpin>(
     mut stream: R,
     is_stderr: bool,
     log_path: PathBuf,
     entry: Arc<Mutex<JobEntry>>,
+    job_id: String,
+    session_id: Arc<RwLock<String>>,
+    chunk_tx: Arc<RwLock<Option<broadcast::Sender<AgentEvent>>>>,
 ) {
     let mut log_opts = tokio::fs::OpenOptions::new();
     log_opts.create(true).append(true);
@@ -1001,7 +1281,9 @@ async fn pump_lossy_lines<R: AsyncRead + Unpin>(
 
     let mut chunk = vec![0u8; 32 * 1024];
     let mut pending: Vec<u8> = Vec::with_capacity(1024);
+    let mut utf8_carry: Vec<u8> = Vec::with_capacity(64);
     let mut batch_lines: Vec<String> = Vec::with_capacity(64);
+    let stream_name = if is_stderr { "stderr" } else { "stdout" };
 
     let decode_preview_line = |raw: &[u8]| -> String {
         let slice = if raw.last() == Some(&b'\r') {
@@ -1021,6 +1303,20 @@ async fn pump_lossy_lines<R: AsyncRead + Unpin>(
     loop {
         match stream.read(&mut chunk).await {
             Ok(0) => {
+                if !utf8_carry.is_empty() {
+                    let tail_text = drain_utf8_with_carry(&mut utf8_carry, true);
+                    if !tail_text.is_empty() {
+                        if let Some(ctx) = chunk_tx.read().await.clone() {
+                            if ctx.receiver_count() > 0 {
+                                let sid = session_id.read().await.clone();
+                                let g = entry.lock().await;
+                                if g.announced {
+                                    emit_utf8_stream_chunks(&tail_text, &sid, &job_id, stream_name, &ctx);
+                                }
+                            }
+                        }
+                    }
+                }
                 if !pending.is_empty() {
                     batch_lines.push(decode_preview_line(&pending));
                     pending.clear();
@@ -1038,6 +1334,25 @@ async fn pump_lossy_lines<R: AsyncRead + Unpin>(
                         let _ = f.write_all(to_write).await;
                         let _ = f.flush().await;
                         log_bytes += to_write.len();
+                    }
+                }
+
+                // 1b. Stream valid UTF-8 chunks on dedicated `chunk_tx` ONLY when an ACP v2
+                // subscriber is attached AND the job is announced (holding `entry.lock()` while
+                // sending so chunks are strictly ordered after `Started` and before `Exited`).
+                if let Some(ctx) = chunk_tx.read().await.clone() {
+                    if ctx.receiver_count() > 0 {
+                        let sid = session_id.read().await.clone();
+                        let g = entry.lock().await;
+                        if g.announced {
+                            utf8_carry.extend_from_slice(data);
+                            let text = drain_utf8_with_carry(&mut utf8_carry, false);
+                            if !text.is_empty() {
+                                emit_utf8_stream_chunks(&text, &sid, &job_id, stream_name, &ctx);
+                            }
+                        }
+                    } else if !utf8_carry.is_empty() {
+                        utf8_carry.clear();
                     }
                 }
 

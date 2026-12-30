@@ -181,7 +181,22 @@ impl OpenAiResponsesClient {
     }
 
     fn build_payload(&self, req: &ModelRequest) -> Value {
-        let mut input: Vec<Value> = Vec::with_capacity(req.input.len());
+        let mut input: Vec<Value> = Vec::with_capacity(req.input.len() + 1);
+        // On OpenAI Responses (notably the ChatGPT Codex backend), the top-level `instructions`
+        // field is not KV-cached across requests, whereas `input[0]` developer messages achieve
+        // >98% cache hit rates (including across `tool_choice: "auto" -> "none"`). Keep a tiny
+        // constant top-level stub and place the full static prompt in `input[0]` (strictly scoped
+        // to OpenAI Responses; Anthropic retains `system` with explicit `cache_control`).
+        let top_instructions = if req.instructions.trim().is_empty() {
+            req.instructions.as_str()
+        } else {
+            input.push(json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": req.instructions }]
+            }));
+            "You are Seffle."
+        };
         for item in &req.input {
             let Some(rendered) = Self::render_context_item(item) else {
                 continue;
@@ -210,7 +225,7 @@ impl OpenAiResponsesClient {
         // 100% of the warm KV-cache prefix and disable tool execution strictly via `tool_choice`.
         let mut payload = json!({
             "model": req.model,
-            "instructions": req.instructions,
+            "instructions": top_instructions,
             "input": input,
             "tools": [Self::build_tool_schema(req)],
             "tool_choice": if req.allow_tools { "auto" } else { "none" },
@@ -1346,13 +1361,31 @@ mod tests {
         };
         let payload = client.build_payload(&req);
         assert_eq!(payload["tools"][0]["type"], "custom");
+        assert_eq!(payload["instructions"], "You are Seffle.");
         let input = payload["input"].as_array().unwrap();
-        assert_eq!(input.len(), 1);
-        let content = input[0]["content"].as_array().unwrap();
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[0]["content"][0]["text"], "sys");
+        let content = input[1]["content"].as_array().unwrap();
         assert_eq!(content.len(), 2);
         assert_eq!(content[0]["type"], "input_text");
         assert_eq!(content[1]["type"], "input_image");
         assert_eq!(content[1]["image_url"], "data:image/png;base64,iVBORw0KGgo=");
+
+        // Empty instructions omit the input[0] developer message; allow_tools=false preserves prefix & tools.
+        let mut req_no_tools = req.clone();
+        req_no_tools.allow_tools = false;
+        let payload_no_tools = client.build_payload(&req_no_tools);
+        assert_eq!(payload_no_tools["instructions"], "You are Seffle.");
+        assert_eq!(payload_no_tools["input"][0], payload["input"][0]);
+        assert_eq!(payload_no_tools["tools"], payload["tools"]);
+        assert_eq!(payload_no_tools["tool_choice"], "none");
+
+        let mut req_empty_instr = req;
+        req_empty_instr.instructions = "   ".into();
+        let payload_empty = client.build_payload(&req_empty_instr);
+        assert_eq!(payload_empty["input"].as_array().unwrap().len(), 1);
+        assert_eq!(payload_empty["input"][0]["role"], "user");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use crate::agent::{AgentEvent, AgentSession, TurnSummary};
 use crate::config::{McpServerConfig, ReplMode, SeffleConfig};
 use crate::context::{BlockKind, Checkpoint, ContextBlock, ContextSnapshot, ContextStats};
+use crate::jobs::{JobSnapshot, JobSupervisor};
 use crate::llm::{ContextItem, ImageAttachment, ModelClient, TokenUsage};
 use crate::mcp::McpManager;
 use crate::repl::EvalOutput;
@@ -13,7 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
 
 // ============================================================================
 // Append-Only Session Journal (Enables ACP `loadSession` & CLI `--resume`)
@@ -507,11 +508,22 @@ struct ManagedSession {
     queued_prompts: Arc<std::sync::atomic::AtomicUsize>,
     /// Latches pipelined `session/cancel` arriving ONLY while a spawned `session/prompt` is queued.
     pending_cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Kept outside `session` mutex so ACP `handle_prompt` reads REPL mode without blocking behind
+    /// an active turn (preserving pipelined `active_prompts` refcounting and `session/cancel`!).
+    repl_mode: Arc<RwLock<ReplMode>>,
     /// Kept outside `session` mutex so `steer` wakes parked `WakeMux` yields in <1ms without blocking!
     steer: SteerQueue,
+    /// Kept outside `session` mutex so daemon/ACP clients can list/kill background jobs non-blockingly!
+    jobs: JobSupervisor,
     /// Kept outside `session` mutex so daemon/ACP clients can list, steer, and cancel children
     /// scoped strictly to this owning session without waiting for the parent turn to finish!
     subagents: SubagentSupervisor,
+    /// Session-scoped lifecycle broadcast channel so ACP clients receive job/subagent updates even
+    /// between turns!
+    lifecycle_tx: broadcast::Sender<AgentEvent>,
+    /// Separate lossy broadcast channel for ACP v2 background-job output chunks (isolated from
+    /// critical lifecycle transitions so output bursts never evict job/subagent events).
+    chunk_tx: broadcast::Sender<AgentEvent>,
 }
 
 pub struct SessionInfo {
@@ -578,7 +590,10 @@ impl SessionManager {
         let _ = self.journal.record_created(&meta);
 
         let steer = session.steer_queue();
+        let jobs = session.jobs_handle();
         let subagents = session.subagents_handle();
+        let lifecycle_tx = session.lifecycle_sender();
+        let chunk_tx = session.chunk_sender();
         self.sessions.lock().await.insert(
             info.session_id.clone(),
             Arc::new(ManagedSession {
@@ -588,8 +603,12 @@ impl SessionManager {
                 cancel_tx: Arc::new(Mutex::new(None)),
                 queued_prompts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 pending_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                repl_mode: Arc::new(RwLock::new(info.repl_mode)),
                 steer,
+                jobs,
                 subagents,
+                lifecycle_tx,
+                chunk_tx,
             }),
         );
         Ok(info)
@@ -614,7 +633,8 @@ impl SessionManager {
         };
         let _load_guard = load_lock.lock().await;
 
-        if let Some(existing) = self.sessions.lock().await.get(session_id).cloned() {
+        let existing = self.sessions.lock().await.get(session_id).cloned();
+        if let Some(existing) = existing {
             let guard = existing.session.lock().await;
             return Ok(SessionInfo {
                 session_id: guard.id.clone(),
@@ -671,7 +691,10 @@ impl SessionManager {
         };
         let created_at = loaded.meta.created_at;
         let steer = session.steer_queue();
+        let jobs = session.jobs_handle();
         let subagents = session.subagents_handle();
+        let lifecycle_tx = session.lifecycle_sender();
+        let chunk_tx = session.chunk_sender();
         self.sessions.lock().await.insert(
             info.session_id.clone(),
             Arc::new(ManagedSession {
@@ -685,8 +708,12 @@ impl SessionManager {
                 cancel_tx: Arc::new(Mutex::new(None)),
                 queued_prompts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 pending_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                repl_mode: Arc::new(RwLock::new(info.repl_mode)),
                 steer,
+                jobs,
                 subagents,
+                lifecycle_tx,
+                chunk_tx,
             }),
         );
         Ok(info)
@@ -716,14 +743,20 @@ impl SessionManager {
         // Acquire session lock FIRST so a concurrent `session/prompt` queues cleanly instead of
         // overwriting `cancel_tx` and silently aborting the in-flight turn!
         let mut guard = entry.session.lock().await;
-        entry
-            .queued_prompts
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        let pre_cancelled = entry
-            .pending_cancel
-            .swap(false, std::sync::atomic::Ordering::SeqCst);
-        let (cancel_tx, cancel_rx) = watch::channel(pre_cancelled);
-        *entry.cancel_tx.lock().await = Some(cancel_tx);
+        // Acquire `cancel_tx` lock BEFORE decrementing `queued_prompts` so there is NEVER a window
+        // where `cancel()` sees both `cancel_tx == None` and `queued_prompts == 0`!
+        let cancel_rx = {
+            let mut cancel_slot = entry.cancel_tx.lock().await;
+            entry
+                .queued_prompts
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            let pre_cancelled = entry
+                .pending_cancel
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
+            let (cancel_tx, cancel_rx) = watch::channel(pre_cancelled);
+            *cancel_slot = Some(cancel_tx);
+            cancel_rx
+        };
 
         // Record `TurnStarted` BEFORE execution so a crash/SIGKILL mid-turn is detected & repaired!
         let persisted_before = entry
@@ -825,6 +858,47 @@ impl SessionManager {
         Ok(())
     }
 
+    /// List all background jobs belonging strictly to `session_id` (non-blocking, late-attach safe).
+    pub async fn list_jobs(&self, session_id: &str) -> Result<Vec<JobSnapshot>> {
+        let entry = self.get(session_id).await?;
+        Ok(entry.jobs.list().await)
+    }
+
+    /// Kill a specific background job belonging strictly to `session_id` without blocking on turns.
+    pub async fn kill_job(&self, session_id: &str, job_id: &str) -> Result<JobSnapshot> {
+        let entry = self.get(session_id).await?;
+        entry.jobs.kill(job_id).await
+    }
+
+    /// Snapshot active announced background jobs and running subagents for ACP v2 `state_update`.
+    pub async fn active_background(
+        &self,
+        session_id: &str,
+    ) -> Result<(Vec<JobSnapshot>, Vec<SubagentSnapshot>)> {
+        let entry = self.get(session_id).await?;
+        let jobs = entry.jobs.active_announced_snapshots().await;
+        let agents = entry.subagents.active_snapshots().await;
+        Ok((jobs, agents))
+    }
+
+    /// Subscribe to session-scoped lifecycle events (jobs and subagents) surviving across turns.
+    pub async fn subscribe_session_events(
+        &self,
+        session_id: &str,
+    ) -> Result<broadcast::Receiver<AgentEvent>> {
+        let entry = self.get(session_id).await?;
+        Ok(entry.lifecycle_tx.subscribe())
+    }
+
+    /// Subscribe to ACP v2 background-job output chunks (kept isolated from lifecycle events).
+    pub async fn subscribe_session_chunks(
+        &self,
+        session_id: &str,
+    ) -> Result<broadcast::Receiver<AgentEvent>> {
+        let entry = self.get(session_id).await?;
+        Ok(entry.chunk_tx.subscribe())
+    }
+
     /// List all child subagents belonging strictly to `session_id` (non-blocking, late-attach safe).
     pub async fn list_subagents(&self, session_id: &str) -> Result<Vec<SubagentSnapshot>> {
         let entry = self.get(session_id).await?;
@@ -871,8 +945,8 @@ impl SessionManager {
 
     pub async fn repl_mode(&self, session_id: &str) -> Result<ReplMode> {
         let entry = self.get(session_id).await?;
-        let guard = entry.session.lock().await;
-        Ok(guard.config.repl_mode)
+        let mode = *entry.repl_mode.read().await;
+        Ok(mode)
     }
 
     pub async fn set_model(&self, session_id: &str, model: &str) -> Result<SessionInfo> {
@@ -891,6 +965,7 @@ impl SessionManager {
         let entry = self.get(session_id).await?;
         let mut guard = entry.session.lock().await;
         guard.set_repl_mode(mode).await?;
+        *entry.repl_mode.write().await = guard.config.repl_mode;
         Ok(SessionInfo {
             session_id: guard.id.clone(),
             model: guard.config.model.clone(),

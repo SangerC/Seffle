@@ -905,6 +905,10 @@ async fn print_cli_events(mut rx: mpsc::UnboundedReceiver<AgentEvent>, mode: Rep
                     output.cell_index, output.duration_ms
                 );
             }
+            AgentEvent::JobEvent { kind, snapshot, .. } => {
+                eprintln!("[job {} {:?}: {}]", snapshot.id, kind, snapshot.command);
+            }
+            AgentEvent::JobOutputChunk { .. } => {}
             AgentEvent::SubagentEvent { kind, snapshot, .. } => {
                 eprintln!("[subagent {} {:?}]", snapshot.id, kind);
             }
@@ -919,8 +923,8 @@ async fn print_cli_events(mut rx: mpsc::UnboundedReceiver<AgentEvent>, mode: Rep
             }
             AgentEvent::YieldWaiting { spec } => {
                 eprintln!(
-                    "[yielding on jobs={:?} agents={:?} (regex={:?})]",
-                    spec.job_ids, spec.agent_ids, spec.until_regex
+                    "[yielding on jobs={:?} agents={:?} mcp={:?} (regex={:?})]",
+                    spec.job_ids, spec.agent_ids, spec.mcp_ids, spec.until_regex
                 );
             }
             AgentEvent::YieldWoke { result } => {
