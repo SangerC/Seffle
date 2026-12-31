@@ -2,7 +2,7 @@
 name = "seffle"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/SangerC/Seffle"
 description = "Minimal, high-leverage LLM harness built around a stateful REPL"
 
